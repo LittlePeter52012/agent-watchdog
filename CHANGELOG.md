@@ -2,6 +2,11 @@
 
 All notable changes to `agent-watchdog` are documented here.
 
+## [0.1.2] - 2026-12-21
+
+### Fixed
+- **Strict structural hook recognition (`is_our_hook`):** tightened hook matching from loose substring checks to exact command-structure parsing (`shlex.split` + exact script basename `agent_watchdog.py` + `hook` subcommand) covering `v0.1.1+` positional-parameter commands, `v0.1.0` embedded commands, and `v0.1.0` spaced-path upgrades. Eliminates false-positive removal of unrelated sibling hooks such as `python3 /opt/ci/ci_agent_watchdog.py --mode hooks` during `install` or `uninstall` across Claude Code (`Stop`), Codex (`Stop`), Gemini CLI (`AfterAgent`), and Cursor (`stop`).
+
 ## [0.1.1] - 2026-12-21
 
 ### Fixed

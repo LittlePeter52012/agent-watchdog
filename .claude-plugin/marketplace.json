@@ -10,7 +10,7 @@
       "name": "agent-watchdog",
       "source": "./plugin",
       "description": "Read-only cross-agent supervisor workflow and lease CLI skill. Registers scoped turn-completion leases, enforces two-tier review discipline, and wakes supervisors only when idle and draft-free.",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "license": "AGPL-3.0-only"
     }
   ]

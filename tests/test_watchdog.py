@@ -213,23 +213,100 @@ class TestAdaptersInstallUninstall(unittest.TestCase):
 
     def test_merge_stop_preserves_siblings_in_same_group(self):
         with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            legacy_v010 = "/bin/sh -c '/usr/bin/python3 -I /opt/old/watchdog/agent_watchdog.py hook >/dev/null 2>&1 || exit 0'"
+            legacy_v010_spaced = "/bin/sh -c '/usr/bin/python3 -I '/tmp/Folder With Spaces/watchdog/agent_watchdog.py' hook >/dev/null 2>&1 || exit 0'"
+            unrelated_similar = "python3 /opt/ci/ci_agent_watchdog.py --mode hooks"
             data = {
                 "hooks": {
                     "Stop": [
                         {"hooks": [
                             {"type": "command", "command": "echo sibling-1"},
-                            {"type": "command", "command": "old agent_watchdog.py hook"},
-                            {"type": "command", "command": "echo sibling-2"},
+                            {"type": "command", "command": legacy_v010},
+                            {"type": "command", "command": unrelated_similar},
                         ]},
-                        {"hooks": [{"type": "command", "command": "old agent_watchdog.py hook"}]},
+                        {"hooks": [{"type": "command", "command": legacy_v010_spaced}]},
                     ]
                 }
             }
             self.assertTrue(mod.merge_stop(data))
             self.assertEqual(len(data["hooks"]["Stop"]), 2)
             self.assertEqual([h["command"] for h in data["hooks"]["Stop"][0]["hooks"]],
-                             ["echo sibling-1", "echo sibling-2"])
+                             ["echo sibling-1", unrelated_similar])
             self.assertFalse(mod.merge_stop(data))
+
+    def test_unrelated_similar_hook_preserved_across_all_adapters(self):
+        """Regression for false-positive hook deletion of similarly named sibling commands."""
+        similar = "python3 /opt/ci/ci_agent_watchdog.py --mode hooks"
+        similar_sh = "/bin/sh -c '/usr/bin/python3 -I /opt/ci/ci_agent_watchdog.py hook >/dev/null 2>&1 || exit 0'"
+        similar_args = "/bin/sh -c '/usr/bin/python3 -I /opt/ci/agent_watchdog.py --mode hooks >/dev/null 2>&1 || exit 0'"
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            # Seed Claude Code Stop, Codex Stop, Gemini CLI AfterAgent, and Cursor stop with all 3 unrelated commands.
+            (home / ".claude").mkdir()
+            (home / ".claude/settings.json").write_text(json.dumps({
+                "hooks": {"Stop": [{"hooks": [
+                    {"type": "command", "command": similar, "timeout": 5},
+                    {"type": "command", "command": similar_sh, "timeout": 5},
+                    {"type": "command", "command": similar_args, "timeout": 5},
+                ]}]}
+            }))
+            (home / ".codex").mkdir()
+            (home / ".codex/hooks.json").write_text(json.dumps({
+                "hooks": {"Stop": [{"hooks": [{"type": "command", "command": similar, "timeout": 5}]}]}
+            }))
+            (home / ".gemini").mkdir()
+            (home / ".gemini/settings.json").write_text(json.dumps({
+                "hooks": {"AfterAgent": [{"hooks": [{"type": "command", "command": similar, "timeout": 10000}]}]}
+            }))
+            (home / ".cursor").mkdir()
+            (home / ".cursor/hooks.json").write_text(json.dumps({
+                "version": 1, "hooks": {"stop": [{"command": similar}]}
+            }))
+
+            # Run real bin/agent-watchdog install --tools auto twice (idempotent) then uninstall
+            env = isolated_env(home, {"AGENT_WATCHDOG_PYTHON": sys.executable})
+            for cmd_args in (["install", "--tools", "auto"], ["install", "--tools", "auto"]):
+                r = subprocess.run([str(BIN), *cmd_args], capture_output=True, text=True, env=env, timeout=15)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+            # Verify all unrelated commands survived AND only 1 watchdog hook added per file
+            c_data = json.loads((home / ".claude/settings.json").read_text())
+            self.assertEqual(len(c_data["hooks"]["Stop"]), 2)
+            self.assertEqual([h["command"] for h in c_data["hooks"]["Stop"][0]["hooks"]],
+                             [similar, similar_sh, similar_args])
+
+            x_data = json.loads((home / ".codex/hooks.json").read_text())
+            self.assertEqual(len(x_data["hooks"]["Stop"]), 2)
+            self.assertEqual(x_data["hooks"]["Stop"][0]["hooks"][0]["command"], similar)
+
+            g_data = json.loads((home / ".gemini/settings.json").read_text())
+            self.assertEqual(len(g_data["hooks"]["AfterAgent"]), 2)
+            self.assertEqual(g_data["hooks"]["AfterAgent"][0]["hooks"][0]["command"], similar)
+
+            cu_data = json.loads((home / ".cursor/hooks.json").read_text())
+            self.assertEqual(len(cu_data["hooks"]["stop"]), 2)
+            self.assertEqual(cu_data["hooks"]["stop"][0]["command"], similar)
+
+            # Uninstall must remove ONLY our hook, keeping every unrelated similar command intact
+            u = subprocess.run([str(BIN), "uninstall", "--tools", "claude,codex,gemini,cursor"],
+                               capture_output=True, text=True, env=env, timeout=15)
+            self.assertEqual(u.returncode, 0, u.stdout + u.stderr)
+
+            c_after = json.loads((home / ".claude/settings.json").read_text())
+            self.assertEqual(len(c_after["hooks"]["Stop"]), 1)
+            self.assertEqual([h["command"] for h in c_after["hooks"]["Stop"][0]["hooks"]],
+                             [similar, similar_sh, similar_args])
+
+            x_after = json.loads((home / ".codex/hooks.json").read_text())
+            self.assertEqual(len(x_after["hooks"]["Stop"]), 1)
+            self.assertEqual(x_after["hooks"]["Stop"][0]["hooks"][0]["command"], similar)
+
+            g_after = json.loads((home / ".gemini/settings.json").read_text())
+            self.assertEqual(len(g_after["hooks"]["AfterAgent"]), 1)
+            self.assertEqual(g_after["hooks"]["AfterAgent"][0]["hooks"][0]["command"], similar)
+
+            cu_after = json.loads((home / ".cursor/hooks.json").read_text())
+            self.assertEqual(cu_after["hooks"]["stop"], [{"command": similar}])
 
     def test_opencode_refuses_unmanaged_overwrite(self):
         with tempfile.TemporaryDirectory() as td:

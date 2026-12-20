@@ -112,9 +112,9 @@ agent-watchdog stop
 
 ## Supported agent tools & presets
 
-All six adapters in this public `v0.1.1` package are verified by **20 isolated unit/regression tests** (temporary `HOME`, mocked `cmux`, Python 3.9 & 3.12+, including paths with spaces). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
+All six adapters in this public `v0.1.2` package are verified by **21 isolated unit/regression tests** (temporary `HOME`, mocked `cmux`, Python 3.9 & 3.12+, including paths with spaces and strict sibling-hook preservation). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
 
-| Tool | Adapter ID | Config target | Hook event | Public `v0.1.1` verification & boundary |
+| Tool | Adapter ID | Config target | Hook event | Public `v0.1.2` verification & boundary |
 |---|---|---|---|---|
 | **Claude Code** | `claude` | `~/.claude/settings.json` | `hooks.Stop` | **Core · Isolated unit tests passed** (logic migrated from a private `cmux 2.0` workflow live-tested on Claude Code; live E2E of the extracted public package pending) |
 | **Codex** | `codex` | `~/.codex/hooks.json` | `hooks.Stop` | **Core · Isolated unit tests passed** (logic migrated from a private `cmux 2.0` workflow live-tested on Codex + `acpmux` pool; restart existing Codex sessions once after `install`; public live E2E pending) |
