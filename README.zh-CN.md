@@ -55,7 +55,16 @@
 
 ## 60 秒快速开始
 
-**环境要求：** macOS 或 Linux，Bash、Git、Python 3.9+（仅标准库，macOS 自带 `/usr/bin/python3` 即可运行）。自动唤醒依赖 [cmux](https://github.com/manaflow-ai/cmux)；不含 `cmux` 的环境下仍可直接使用可迁移 Skill 与规则预设（自动退回清晰的手工复唤流程，不写轮询脚本）。
+**环境要求：** macOS 或 Linux，Bash、Git、Python 3.9+（仅标准库，macOS 自带 `/usr/bin/python3` 即可运行）。
+
+**自动唤醒的 `cmux` 能力要求：** 租约自动唤醒需要支持 `cmux --json session current snapshot`（返回 `workspaces`/`tabs`/`terminals`/`agents`）、`terminal <id> screen read --details`、`terminal send` 与 `CMUX_TUI_TERMINAL_ID` 的 **`cmux 2.0+`（`cmux-tui`）** 版本（对话标签还需 `session-idle-facts-v1` 与 `agent send`）。使用前可用一条命令自检：
+
+```bash
+cmux --json session current snapshot
+```
+
+> [!IMPORTANT]
+> 其他或较旧的 `cmux` 发行版（例如 `v0.65.x`，其 `cmux session` 仅含 `move`/`restore` 而无 `session current snapshot`）不支持自动登记租约，执行 `agent-watchdog add` 会退出并提示 `cannot read cmux snapshot`。在此类环境或未安装 `cmux` 时，请直接使用下方的**可迁移 Skill 与规则预设**并退回手工复唤（依然禁止后台轮询脚本）。
 
 ### 1. 安装 CLI
 
@@ -72,13 +81,13 @@ export PATH="$HOME/.local/bin:$PATH"   # 如 ~/.local/bin 不在 PATH 中可写�
 # 查看全部 6 端适配器与验证级别
 agent-watchdog adapters
 
-# 先只读预览将要修改哪些配置文件
+# 先只读预览将要修改哪些配置文件（默认 --tools auto）
 agent-watchdog install --tools auto --dry-run
 
-# 幂等安装（修改前自动备份原文件，保留既有钩子）
+# 按本机已检测到的工具幂等安装（修改前自动备份原文件，保留既有钩子）
 agent-watchdog install --tools auto
 
-# 自检
+# 自检（裸 doctor 与 install 默认同为 auto 检测范围；可用 --tools 指定范围）
 agent-watchdog doctor
 ```
 
@@ -106,16 +115,16 @@ agent-watchdog stop
 
 ## 支持的工具与预设矩阵
 
-为避免夸大宣传，下表明确区分**真实端到端实测通过**与**已按真实配置格式完成单元测试的扩展预设**：
+本公开仓库 `v0.1.1` 的全部 6 端适配器均已通过 **20 项全隔离单元/回归测试**（临时 `HOME`、封闭模拟 `cmux`、Python 3.9 与 3.12+、含空格路径实跑）。为避免把私有原版历史实测与独立公开版混淆，下表如实区分来源与公开版当前测试范围：
 
-| 工具 | 适配器 ID | 配置文件 | 钩子事件 | 验证状态与边界 |
+| 工具 | 适配器 ID | 配置文件 | 钩子事件 | 公开版 `v0.1.1` 验证状态与边界 |
 |---|---|---|---|---|
-| **Claude Code** | `claude` | `~/.claude/settings.json` | `hooks.Stop` | **核心 · 真实 E2E 实测**（cmux 终端/对话、IDE 徽章与多行草稿保护） |
-| **Codex** | `codex` | `~/.codex/hooks.json` | `hooks.Stop` | **核心 · 真实 E2E 实测**（终端、`acpmux` 对话池、app-server 三档强证据解析；既有旧会话需重启一次加载新钩子） |
-| **Antigravity** | `antigravity` | `~/.gemini/config/hooks.json` | `agent-watchdog.{Stop, turn-completion}` | **核心 · 真实 E2E 实测**（cmux 终端/对话 + 外部 `--agy-session` UUID） |
-| **Gemini CLI** | `gemini` | `~/.gemini/settings.json` | `hooks.AfterAgent` | **扩展预设 · 配置格式与单测通过**（保留已有钩子、毫秒超时 5000ms；真机 cmux 端到端待更多场景验证） |
-| **Cursor** | `cursor` | `~/.cursor/hooks.json` | `hooks.stop` | **扩展预设 · 配置格式与单测通过**（`version: 1` 格式、保留同类钩子；独立 IDE 面板外需手工复唤） |
-| **OpenCode** | `opencode` | `~/.config/opencode/plugins/agent-watchdog.js` | `event: session.idle` | **扩展预设 · 插件接口与单测通过**（带托管标记的 ESM 插件，拒绝覆盖用户自写文件；真机 TUI 实测待补充） |
+| **Claude Code** | `claude` | `~/.claude/settings.json` | `hooks.Stop` | **核心 · 隔离单测已过**（核心逻辑迁移自此前在 `cmux 2.0` 实机验证过的私有原版；抽离后的公开版自身真机 E2E 待补测） |
+| **Codex** | `codex` | `~/.codex/hooks.json` | `hooks.Stop` | **核心 · 隔离单测已过**（核心逻辑迁移自此前在 `cmux 2.0` 与 `acpmux` 池实机验证过的私有原版；既有旧会话需重启一次；公开版自身真机 E2E 待补测） |
+| **Antigravity** | `antigravity` | `~/.gemini/config/hooks.json` | `agent-watchdog.{Stop, turn-completion}` | **核心 · 隔离单测已过**（核心逻辑迁移自此前在 `cmux 2.0` 及 `--agy-session` UUID 实机验证过的私有原版；公开版自身真机 E2E 待补测） |
+| **Gemini CLI** | `gemini` | `~/.gemini/settings.json` | `hooks.AfterAgent` | **扩展预设 · 配置格式与隔离单测已过**（保留已有钩子、毫秒超时 5000ms；真机端到端待测） |
+| **Cursor** | `cursor` | `~/.cursor/hooks.json` | `hooks.stop` | **扩展预设 · 配置格式与隔离单测已过**（`version: 1` 格式、保留同类钩子；独立 IDE 非 `cmux 2.0+` 场景退回手工复唤；真机端到端待测） |
+| **OpenCode** | `opencode` | `~/.config/opencode/plugins/agent-watchdog.js` | `event: session.idle` | **扩展预设 · 插件接口与隔离单测已过**（带托管标记的 ESM 插件，拒绝覆盖用户自写文件；真机 TUI 实测待补充） |
 
 ## 可迁移的监军智能体与规则预设
 
@@ -151,9 +160,9 @@ agent-watchdog stop
 | 命令 | 说明 |
 |---|---|
 | `agent-watchdog adapters [--json]` | 查看全部 6 端适配器、配置路径、安装状态与验证级别 |
-| `agent-watchdog install [--tools core\|auto\|all\|a,b] [--dry-run]` | 幂等安装轮次结束钩子（支持只读预览与改前自动备份） |
+| `agent-watchdog install [--tools auto\|core\|all\|a,b] [--dry-run]` | 幂等安装轮次结束钩子（默认 `auto`；支持只读预览与改前自动备份） |
 | `agent-watchdog uninstall [--tools all\|a,b] [--dry-run]` | 仅移除本工具钩子，保留同组/同文件中的其他钩子 |
-| `agent-watchdog doctor [--tools ...]` | 核对钩子状态、程序路径与当前租约数 |
+| `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | 核对目标范围（默认 `auto`）的钩子状态、`cmux` 快照能力与当前租约数 |
 | `agent-watchdog add --tab <目标> \| --workspace <目标> \| --agy-session <UUID>` | 登记或续期租约（支持 `--ttl`、`--supervisor`、`--name`） |
 | `agent-watchdog list [--json]` | 执行到期/关闭检查并列出租约、待验队列与上次唤醒 |
 | `agent-watchdog stop [--id <租约> \| --all]` | 注销租约（不按 PID 盲杀，避免误伤复用 PID 的进程） |

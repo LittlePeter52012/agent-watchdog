@@ -39,14 +39,18 @@ polling loops or stealing the user's keyboard input.
    status block (checklist IDs, per-issue rejection counts, last verified commit
    or line cursor) so the next wakeup audits incremental changes first.
 
-## Lease CLI commands (when `agent-watchdog` + `cmux` are installed)
+## Lease CLI commands (when `agent-watchdog` + compatible `cmux 2.0+` are installed)
+
+First confirm `cmux --json session current snapshot` succeeds (older builds such
+as `v0.65.x` lack this subcommand; if unavailable, explicitly tell the user
+automatic wakeup is unavailable and fall back to manual re-invocation).
 
 Always **register the lease first, then immediately check whether the target's
 latest turn already finished** (prevents missing a completion that occurred right
 before registration):
 
 ```bash
-# Check installation & adapters
+# Check installation, cmux snapshot capability, and adapters
 agent-watchdog doctor
 agent-watchdog adapters
 
@@ -76,7 +80,8 @@ When a turn-completion hook delivers `[Watchdog Wake] ...` (or `【监军唤醒�
 
 ## Installing hooks (ask before modifying user configs)
 
-Preview first with `--dry-run`, then confirm with the user before writing:
+Preview first with `--dry-run`, then confirm with the user before writing (both
+`install` and `doctor` default to `--tools auto`; pass `--tools` to override):
 
 ```bash
 agent-watchdog install --tools auto --dry-run

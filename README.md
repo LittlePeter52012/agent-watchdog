@@ -55,7 +55,16 @@ When one AI coding agent supervises or reviews another long-running agent task, 
 
 ## 60-second quick start
 
-**Requirements:** macOS or Linux, Bash, Git, Python 3.9+ (stdlib only — `/usr/bin/python3` on macOS works out of the box), and [cmux](https://github.com/manaflow-ai/cmux) for automatic terminal/conversation wakeup. The portable Skill and rule presets work in any AI coding agent even without `cmux` (with explicit manual re-invoke fallback).
+**Requirements:** macOS or Linux, Bash, Git, and Python 3.9+ (stdlib only — `/usr/bin/python3` on macOS works out of the box).
+
+**Automatic wakeup requirement (`cmux` capability contract):** Automatic turn-completion wakeup requires a **`cmux 2.0+` (`cmux-tui`)** build that exposes `cmux --json session current snapshot` (returning `workspaces`, `tabs`, `terminals`, `agents`), `cmux --json terminal <id> screen read --details`, `terminal send`, and `CMUX_TUI_TERMINAL_ID` (plus `session-idle-facts-v1` and `agent send` for conversation tabs). Verify your `cmux` build first:
+
+```bash
+cmux --json session current snapshot
+```
+
+> [!IMPORTANT]
+> Different or older `cmux` builds (for example `v0.65.x`, where `cmux session` only exposes `move`/`restore`) do **not** implement `session current snapshot`, so `agent-watchdog add` will exit with `cannot read cmux snapshot`. In those environments — or without `cmux` — use the **portable Skill and rule presets** in explicit manual re-invoke mode (still zero polling loops).
 
 ### 1. Install the CLI
 
@@ -72,13 +81,13 @@ export PATH="$HOME/.local/bin:$PATH"   # add to your shell profile if needed
 # Inspect all supported adapters and verification tiers
 agent-watchdog adapters
 
-# Preview changes without modifying any file
+# Preview changes without modifying any file (defaults to --tools auto)
 agent-watchdog install --tools auto --dry-run
 
-# Install hooks (backs up existing files before editing; idempotent)
+# Install hooks for detected tools (backs up existing files before editing; idempotent)
 agent-watchdog install --tools auto
 
-# Verify health
+# Verify health (bare `doctor` checks the same auto-detected scope; use `--tools` to override)
 agent-watchdog doctor
 ```
 
@@ -103,19 +112,19 @@ agent-watchdog stop
 
 ## Supported agent tools & presets
 
-We clearly separate **live end-to-end verified** adapters from **schema & unit-tested presets** so there are no surprises:
+All six adapters in this public `v0.1.1` package are verified by **20 isolated unit/regression tests** (temporary `HOME`, mocked `cmux`, Python 3.9 & 3.12+, including paths with spaces). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
 
-| Tool | Adapter ID | Config target | Hook event | Status & verification boundary |
+| Tool | Adapter ID | Config target | Hook event | Public `v0.1.1` verification & boundary |
 |---|---|---|---|---|
-| **Claude Code** | `claude` | `~/.claude/settings.json` | `hooks.Stop` | **Core · Real E2E verified** (cmux terminal + conversation, IDE badge draft protection) |
-| **Codex** | `codex` | `~/.codex/hooks.json` | `hooks.Stop` | **Core · Real E2E verified** (cmux terminal + `acpmux` pool + app-server 3-tier resolution; restart existing Codex sessions once after `install`) |
-| **Antigravity** | `antigravity` | `~/.gemini/config/hooks.json` | `agent-watchdog.{Stop, turn-completion}` | **Core · Real E2E verified** (cmux terminal/conversation + external `--agy-session` UUID) |
-| **Gemini CLI** | `gemini` | `~/.gemini/settings.json` | `hooks.AfterAgent` | **Preset · Schema & unit verified** (preserves existing hooks, 5000ms timeout; live E2E inside cmux terminal pending broader user testing) |
-| **Cursor** | `cursor` | `~/.cursor/hooks.json` | `hooks.stop` | **Preset · Schema & unit verified** (`version: 1` format, preserves sibling hooks; live Cursor IDE hook trigger outside cmux requires manual re-invoke) |
-| **OpenCode** | `opencode` | `~/.config/opencode/plugins/agent-watchdog.js` | `event: session.idle` | **Preset · Schema & unit verified** (managed ESM plugin with ownership marker; refuses to overwrite user files; live OpenCode TUI test pending) |
+| **Claude Code** | `claude` | `~/.claude/settings.json` | `hooks.Stop` | **Core · Isolated unit tests passed** (logic migrated from a private `cmux 2.0` workflow live-tested on Claude Code; live E2E of the extracted public package pending) |
+| **Codex** | `codex` | `~/.codex/hooks.json` | `hooks.Stop` | **Core · Isolated unit tests passed** (logic migrated from a private `cmux 2.0` workflow live-tested on Codex + `acpmux` pool; restart existing Codex sessions once after `install`; public live E2E pending) |
+| **Antigravity** | `antigravity` | `~/.gemini/config/hooks.json` | `agent-watchdog.{Stop, turn-completion}` | **Core · Isolated unit tests passed** (logic migrated from a private `cmux 2.0` workflow live-tested on Antigravity + `--agy-session` UUID; public live E2E pending) |
+| **Gemini CLI** | `gemini` | `~/.gemini/settings.json` | `hooks.AfterAgent` | **Preset · Schema & isolated unit tests passed** (preserves existing hooks, 5000ms timeout; live E2E pending) |
+| **Cursor** | `cursor` | `~/.cursor/hooks.json` | `hooks.stop` | **Preset · Schema & isolated unit tests passed** (`version: 1` format, preserves sibling hooks; standalone IDE outside `cmux 2.0+` uses manual re-invoke; live E2E pending) |
+| **OpenCode** | `opencode` | `~/.config/opencode/plugins/agent-watchdog.js` | `event: session.idle` | **Preset · Schema & isolated unit tests passed** (managed ESM plugin with ownership marker; refuses to overwrite user files; live OpenCode TUI test pending) |
 
 > [!NOTE]
-> **Automatic wakeup boundary:** Automatic turn-completion injection requires the supervisor to run in a `cmux` terminal or `cmux` conversation tab. Outside `cmux` (e.g., standalone IDE panels), use the portable Skill/rule presets below — the supervisor explicitly reports that automatic wakeup is unavailable and falls back cleanly to manual re-invocation instead of spawning polling scripts.
+> **Automatic wakeup boundary:** Automatic turn-completion injection requires a compatible `cmux 2.0+` build (`cmux --json session current snapshot`) and a supervisor running in a `cmux` terminal or conversation tab. Outside compatible `cmux` hosts (including `v0.65.x` builds or standalone IDE panels), use the portable Skill/rule presets below — the supervisor explicitly reports that automatic wakeup is unavailable and falls back cleanly to manual re-invocation instead of spawning polling scripts.
 
 ## Portable Agent Skill & presets
 
@@ -151,9 +160,9 @@ You can migrate the **Watchdog Supervisor** workflow (read-only verification, tw
 | Command | Description |
 |---|---|
 | `agent-watchdog adapters [--json]` | List all 6 hook adapters, config paths, install state, and verification tier |
-| `agent-watchdog install [--tools core\|auto\|all\|a,b] [--dry-run]` | Idempotently merge turn-completion hooks (backs up existing files first) |
+| `agent-watchdog install [--tools auto\|core\|all\|a,b] [--dry-run]` | Idempotently merge turn-completion hooks (defaults to `auto`; backs up existing files first) |
 | `agent-watchdog uninstall [--tools all\|a,b] [--dry-run]` | Cleanly remove only `agent-watchdog` hooks, preserving unrelated hooks |
-| `agent-watchdog doctor [--tools ...]` | Verify hook installation, CLI script, and active lease count |
+| `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | Verify hook installation for the selected scope (defaults to `auto`), `cmux` snapshot capability, and active leases |
 | `agent-watchdog add --tab <target> \| --workspace <target> \| --agy-session <uuid>` | Register or renew a supervision lease (`--ttl <sec>`, `--supervisor <id>`, `--name <label>`) |
 | `agent-watchdog list [--json]` | Run expiry/closure checks and list active leases, pending queues, and last wake |
 | `agent-watchdog stop [--id <lease> \| --all]` | Deregister lease(s) without killing unrelated PIDs |

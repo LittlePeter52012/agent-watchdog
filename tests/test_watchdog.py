@@ -505,18 +505,118 @@ class TestRegistryAndRouting(unittest.TestCase):
             self.assertEqual(len(notices), 2)
             self.assertEqual([x["id"] for x in reg["leases"]], ["alive"])
 
-    def test_install_auto_detects_installed_tools(self):
+    def test_install_auto_detects_installed_tools_and_bare_doctor_aligns(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             (home / ".claude").mkdir()
             (home / ".cursor").mkdir()
+            # Before install: bare doctor detects claude & cursor and exits 1 (must not mask missing).
+            pre = run_cli(td, "doctor")
+            self.assertEqual(pre.returncode, 1, pre.stdout + pre.stderr)
+            self.assertIn("missing", pre.stdout)
+            self.assertIn("Claude Code", pre.stdout)
+            self.assertIn("Cursor", pre.stdout)
+            self.assertNotIn("Codex", pre.stdout)
+
+            # Install --tools auto -> installs only claude & cursor.
             r = run_cli(td, "install", "--tools", "auto")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertTrue((home / ".claude/settings.json").exists())
             self.assertTrue((home / ".cursor/hooks.json").exists())
             self.assertFalse((home / ".codex/hooks.json").exists())
-            doc = run_cli(td, "doctor", "--tools", "claude,cursor")
+            self.assertFalse((home / ".gemini/config/hooks.json").exists())
+
+            # Bare doctor AND doctor --tools auto both exit 0.
+            doc_bare = run_cli(td, "doctor")
+            self.assertEqual(doc_bare.returncode, 0, doc_bare.stdout + doc_bare.stderr)
+            doc_auto = run_cli(td, "doctor", "--tools", "auto")
+            self.assertEqual(doc_auto.returncode, 0, doc_auto.stdout + doc_auto.stderr)
+
+            # Remove cursor hook -> bare doctor MUST catch the real missing hook and exit 1.
+            un = run_cli(td, "uninstall", "--tools", "cursor")
+            self.assertEqual(un.returncode, 0, un.stdout + un.stderr)
+            doc_missing = run_cli(td, "doctor")
+            self.assertEqual(doc_missing.returncode, 1, doc_missing.stdout + doc_missing.stderr)
+            self.assertIn("missing", doc_missing.stdout)
+            self.assertIn("Cursor", doc_missing.stdout)
+
+            # Explicit --tools core still requires codex & antigravity and exits 1.
+            doc_core = run_cli(td, "doctor", "--tools", "core")
+            self.assertEqual(doc_core.returncode, 1)
+
+    def test_space_path_hook_execution_idempotent_install_and_uninstall(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            spaced_root = Path(td) / "Folder With Spaces"
+            (spaced_root / "watchdog").mkdir(parents=True)
+            spaced_script = spaced_root / "watchdog" / "agent_watchdog.py"
+            shutil.copy2(SCRIPT, spaced_script)
+
+            # Seed unrelated sibling hook in Claude Code and Cursor
+            (home / ".claude").mkdir()
+            (home / ".claude/settings.json").write_text(json.dumps({
+                "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo keep-sibling", "timeout": 5}]}]}
+            }))
+            (home / ".cursor").mkdir()
+            (home / ".cursor/hooks.json").write_text(json.dumps({
+                "version": 1, "hooks": {"stop": [{"command": "echo keep-cursor"}]}
+            }))
+
+            env = isolated_env(home, {"AGENT_WATCHDOG_PYTHON": sys.executable})
+            def run_spaced(*argv):
+                return subprocess.run(
+                    [sys.executable, "-I", str(spaced_script), *argv],
+                    capture_output=True, text=True, env=env, timeout=15,
+                )
+
+            # Install twice from space-containing path -> idempotent, no duplicates
+            r1 = run_spaced("install", "--tools", "claude,cursor")
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            claude_data1 = json.loads((home / ".claude/settings.json").read_text())
+            self.assertEqual(len(claude_data1["hooks"]["Stop"]), 2)
+            hook_cmd = claude_data1["hooks"]["Stop"][1]["hooks"][0]["command"]
+            self.assertIn("Folder With Spaces", hook_cmd)
+
+            r2 = run_spaced("install", "--tools", "claude,cursor")
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            claude_data2 = json.loads((home / ".claude/settings.json").read_text())
+            self.assertEqual(len(claude_data2["hooks"]["Stop"]), 2, "repeat install must not duplicate hook")
+
+            cursor_data2 = json.loads((home / ".cursor/hooks.json").read_text())
+            self.assertEqual(len(cursor_data2["hooks"]["stop"]), 2, "repeat cursor install must not duplicate")
+
+            # Doctor passes for space-containing path
+            doc = run_spaced("doctor", "--tools", "claude,cursor")
             self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+
+            # Actually execute the generated hook command via /bin/sh -c!
+            # Remove `>/dev/null 2>&1` in a verification variant to prove the exact python script actually ran and printed `{}`!
+            exec_normal = subprocess.run(["/bin/sh", "-c", hook_cmd], capture_output=True, text=True, env=env, timeout=10)
+            self.assertEqual(exec_normal.returncode, 0)
+            probe_cmd = hook_cmd.replace(" >/dev/null 2>&1 || exit 0", "")
+            exec_probe = subprocess.run(["/bin/sh", "-c", probe_cmd], input="{}", capture_output=True, text=True, env=env, timeout=10)
+            self.assertEqual(exec_probe.returncode, 0, exec_probe.stderr)
+            self.assertEqual(exec_probe.stdout.strip(), "{}", "hook from spaced path must actually execute python script")
+
+            # Uninstall cleanly removes ONLY our hook, keeping siblings intact
+            un = run_spaced("uninstall", "--tools", "claude,cursor")
+            self.assertEqual(un.returncode, 0, un.stdout + un.stderr)
+            claude_after = json.loads((home / ".claude/settings.json").read_text())
+            self.assertEqual(len(claude_after["hooks"]["Stop"]), 1)
+            self.assertEqual(claude_after["hooks"]["Stop"][0]["hooks"][0]["command"], "echo keep-sibling")
+            cursor_after = json.loads((home / ".cursor/hooks.json").read_text())
+            self.assertEqual(cursor_after["hooks"]["stop"], [{"command": "echo keep-cursor"}])
+
+    def test_adapters_report_honest_isolated_unit_verification(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = run_cli(td, "adapters", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rows = json.loads(r.stdout)
+            self.assertEqual(len(rows), 6)
+            for row in rows:
+                self.assertEqual(row["verification"], "isolated-unit")
 
 
 class TestPublicPrivacyHygiene(unittest.TestCase):

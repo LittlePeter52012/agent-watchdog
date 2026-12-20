@@ -194,8 +194,7 @@ REPO_ROOT = SELF.parent.parent
 PYTHON_BIN = os.environ.get("AGENT_WATCHDOG_PYTHON") or (
     "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
 )
-HOOK_MARK = "agent_watchdog.py hook"
-HOOK_CMD = "/bin/sh -c '%s -I %s hook >/dev/null 2>&1 || exit 0'" % (
+HOOK_CMD = '/bin/sh -c \'"$1" -I "$2" hook >/dev/null 2>&1 || exit 0\' _ %s %s' % (
     shlex.quote(PYTHON_BIN),
     shlex.quote(str(SELF)),
 )
@@ -249,63 +248,72 @@ def adapter_specs():
             "id": "claude",
             "name": "Claude Code",
             "path": CLAUDE_SETTINGS,
-            "detect_dir": Path.home() / ".claude",
+            "detect_paths": (CLAUDE_SETTINGS, Path.home() / ".claude"),
             "event": "hooks.Stop",
             "tier": "core",
-            "verification": "real-e2e",
-            "notes": "Terminal + cmux conversation tabs; IDE badge draft-safe detection",
+            "verification": "isolated-unit",
+            "notes": "Logic migrated from live-tested cmux 2.0 workflow; public CLI verified via isolated unit tests",
         },
         "codex": {
             "id": "codex",
             "name": "Codex",
             "path": CODEX_HOOKS,
-            "detect_dir": Path.home() / ".codex",
+            "detect_paths": (CODEX_HOOKS, Path.home() / ".codex"),
             "event": "hooks.Stop",
             "tier": "core",
-            "verification": "real-e2e",
-            "notes": "Terminal + acpmux conversation pool + app-server 3-tier resolution",
+            "verification": "isolated-unit",
+            "notes": "Logic migrated from live-tested cmux 2.0 workflow; public CLI verified via isolated unit tests",
         },
         "antigravity": {
             "id": "antigravity",
             "name": "Antigravity",
             "path": ANTIGRAVITY_HOOKS,
-            "detect_dir": Path.home() / ".gemini/config",
+            "detect_paths": (
+                ANTIGRAVITY_HOOKS,
+                Path.home() / ".gemini/antigravity",
+                Path.home() / ".gemini/antigravity-cli",
+                Path.home() / ".gemini/antigravity-ide",
+            ),
             "event": "agent-watchdog.{Stop,turn-completion}",
             "tier": "core",
-            "verification": "real-e2e",
-            "notes": "cmux terminal/conversation + external --agy-session UUID support",
+            "verification": "isolated-unit",
+            "notes": "Logic migrated from live-tested cmux 2.0 workflow (+ --agy-session); public CLI verified via isolated unit tests",
         },
         "gemini": {
             "id": "gemini",
             "name": "Gemini CLI",
             "path": GEMINI_SETTINGS,
-            "detect_dir": Path.home() / ".gemini",
+            "detect_paths": (GEMINI_SETTINGS, Path.home() / ".gemini/GEMINI.md"),
             "event": "hooks.AfterAgent",
             "tier": "preset",
-            "verification": "schema-unit",
-            "notes": "Uses hooks.AfterAgent (ms timeout); terminal wake inside cmux",
+            "verification": "isolated-unit",
+            "notes": "Schema-checked preset (hooks.AfterAgent, 5000ms timeout); live E2E pending",
         },
         "cursor": {
             "id": "cursor",
             "name": "Cursor",
             "path": CURSOR_HOOKS,
-            "detect_dir": Path.home() / ".cursor",
+            "detect_paths": (CURSOR_HOOKS, Path.home() / ".cursor"),
             "event": "hooks.stop",
             "tier": "preset",
-            "verification": "schema-unit",
-            "notes": "Appends command hook to ~/.cursor/hooks.json (version 1); preserves existing hooks",
+            "verification": "isolated-unit",
+            "notes": "Schema-checked preset (version 1 hooks.stop); live E2E pending",
         },
         "opencode": {
             "id": "opencode",
             "name": "OpenCode",
             "path": OPENCODE_PLUGIN,
-            "detect_dir": Path.home() / ".config/opencode",
+            "detect_paths": (OPENCODE_PLUGIN, Path.home() / ".config/opencode"),
             "event": "plugin:session.idle",
             "tier": "preset",
-            "verification": "schema-unit",
-            "notes": "Managed ESM plugin listening to session.idle; invokes agent-watchdog hook",
+            "verification": "isolated-unit",
+            "notes": "Managed ESM plugin preset (session.idle); live E2E pending",
         },
     }
+
+
+def adapter_detected(spec):
+    return any(p.exists() for p in spec["detect_paths"])
 
 
 # ---------- Utilities ----------
@@ -1435,7 +1443,15 @@ def hook_entry(timeout=5):
 
 
 def is_our_hook(h):
-    return isinstance(h, dict) and HOOK_MARK in str(h.get("command") or "")
+    if not isinstance(h, dict):
+        return False
+    cmd = str(h.get("command") or "")
+    if not cmd:
+        return False
+    if cmd == HOOK_CMD:
+        return True
+    return ("agent_watchdog.py" in cmd
+            and (" hook" in cmd or '"$2" hook' in cmd or "' hook" in cmd))
 
 
 def merge_grouped_hook(data, event_name, timeout=5):
@@ -1635,24 +1651,15 @@ def uninstall_json(path, remover, dry_run=False):
     return True
 
 
-def resolve_tools(spec, for_doctor=False):
-    if not spec:
-        if for_doctor:
-            specs = adapter_specs()
-            selected = list(CORE_TOOLS)
-            for tid in ALL_TOOLS:
-                if tid not in selected and (specs[tid]["path"].exists() or specs[tid]["detect_dir"].exists()):
-                    selected.append(tid)
-            return selected
-        return list(CORE_TOOLS)
-    raw = spec.strip().lower()
+def resolve_tools(spec):
+    raw = (spec or "auto").strip().lower()
     if raw == "core":
         return list(CORE_TOOLS)
     if raw == "all":
         return list(ALL_TOOLS)
     if raw == "auto":
         specs = adapter_specs()
-        found = [tid for tid in ALL_TOOLS if specs[tid]["detect_dir"].exists() or specs[tid]["path"].exists()]
+        found = [tid for tid in ALL_TOOLS if adapter_detected(specs[tid])]
         return found or list(CORE_TOOLS)
     chosen = []
     for part in raw.split(","):
@@ -1835,24 +1842,27 @@ def adapter_installed(tid):
     return False
 
 
+def cmux_capability_status():
+    rc, out, _ = cmux("--json", "session", "current", "snapshot", timeout=3)
+    snap = jload(out) if rc == 0 else None
+    if isinstance(snap, dict) and "terminals" in snap and "tabs" in snap:
+        return "ok (session current snapshot supported)"
+    return "unavailable or incompatible (manual re-invoke mode; automatic wakeup requires cmux 2.0+ with 'session current snapshot')"
+
+
 def cmd_doctor(args):
     explicit = getattr(args, "tools", None)
-    tools = resolve_tools(explicit, for_doctor=True)
+    tools = resolve_tools(explicit)
     specs = adapter_specs()
     ok = True
     for tid in tools:
         spec = specs[tid]
         found = adapter_installed(tid)
-        required = bool(explicit) or spec["tier"] == "core"
-        if found:
-            status = "ok"
-        elif required:
-            status = "missing"
-            ok = False
-        else:
-            status = "optional-not-installed"
+        status = "ok" if found else "missing"
+        ok = ok and found
         print("%-22s %-12s %s" % (status, spec["name"], spec["event"]))
     print("script   %s (%s)" % ("ok" if SELF.exists() else "missing", SELF))
+    print("cmux     %s" % cmux_capability_status())
     print("registry %s (%d active lease(s))" % (REG, len(read_registry()["leases"])))
     sys.exit(0 if ok else 1)
 
@@ -1919,7 +1929,7 @@ def main():
     timer.add_argument("--id", required=True)
 
     inst = sub.add_parser("install", help="Install turn-completion hooks (idempotent, backs up first)")
-    inst.add_argument("--tools", help="Comma-separated tools, or core (default), auto, all")
+    inst.add_argument("--tools", help="Comma-separated tools, or auto (default), core, all")
     inst.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
 
     uninst = sub.add_parser("uninstall", help="Remove agent-watchdog hooks cleanly")
@@ -1927,7 +1937,7 @@ def main():
     uninst.add_argument("--dry-run", action="store_true", help="Preview removals without modifying files")
 
     doc = sub.add_parser("doctor", help="Check hook health and registry status")
-    doc.add_argument("--tools", help="Specific tools to require (comma-separated, core, auto, all)")
+    doc.add_argument("--tools", help="Specific tools to require (comma-separated, auto [default], core, all)")
 
     adap = sub.add_parser("adapters", help="List supported agent hook adapters and presets")
     adap.add_argument("--json", action="store_true", help="Output JSON")
