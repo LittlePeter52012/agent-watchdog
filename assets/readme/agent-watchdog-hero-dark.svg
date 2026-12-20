@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 500" role="img" aria-labelledby="title desc">
+  <title id="title">agent-watchdog — lease-based cross-agent supervision</title>
+  <desc id="desc">Event-driven turn-completion hooks, scoped supervision leases, and draft-safe wakeup across AI coding agents.</desc>
+  <defs>
+    <linearGradient id="canvasBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="hubBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#13203A"/>
+      <stop offset="100%" stop-color="#0E172A"/>
+    </linearGradient>
+    <linearGradient id="logoBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="shieldG" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.05" fill="#334155" fill-opacity="0.52"/>
+    </pattern>
+    <clipPath id="outerClip">
+      <rect x="0" y="0" width="1440" height="500" rx="22"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#outerClip)">
+    <rect x="0" y="0" width="1440" height="500" fill="url(#canvasBg)"/>
+    <rect x="0" y="96" width="1440" height="404" fill="url(#dotGrid)"/>
+    <rect x="0" y="0" width="1440" height="96" fill="#0F172A"/>
+    <line x1="0" y1="96" x2="1440" y2="96" stroke="#1E293B" stroke-width="1.2"/>
+
+    <g transform="translate(56,22) scale(0.8125)">
+      <rect x="0" y="0" width="64" height="64" rx="15" fill="url(#logoBg)" stroke="#334155" stroke-width="1.5"/>
+      <path d="M32 12 L49 19 V32 C49 42.5 41.8 49.8 32 53 C22.2 49.8 15 42.5 15 32 V19 Z" fill="url(#shieldG)" fill-opacity="0.2" stroke="url(#shieldG)" stroke-width="2.4" stroke-linejoin="round"/>
+      <ellipse cx="32" cy="31.5" rx="11" ry="6.8" fill="none" stroke="#E2E8F0" stroke-width="2.1"/>
+      <circle cx="32" cy="31.5" r="3.4" fill="#34D399"/>
+      <circle cx="32" cy="31.5" r="1.4" fill="#FFFFFF"/>
+    </g>
+
+    <text x="124" y="47" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="29" font-weight="750" letter-spacing="-0.8">agent-watchdog</text>
+    <rect x="360" y="26" width="232" height="24" rx="6" fill="#13252A" stroke="#115E59" stroke-width="1"/>
+    <text x="476" y="42" text-anchor="middle" fill="#5EEAD4" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10.8" font-weight="650" letter-spacing="0.4">EVENT-DRIVEN AGENT SUPERVISOR</text>
+    <text x="124" y="72" fill="#94A3B8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="14.5">Lease-based turn-completion wakeup, draft-safe delivery, and portable read-only review discipline.</text>
+
+    <rect x="1084" y="34" width="142" height="28" rx="8" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+    <text x="1155" y="52" text-anchor="middle" fill="#CBD5E1" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">Python stdlib</text>
+    <rect x="1238" y="34" width="146" height="28" rx="8" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+    <text x="1311" y="52" text-anchor="middle" fill="#CBD5E1" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">Zero polling</text>
+
+    <path d="M 358 192 C 412 192, 442 220, 492 220" fill="none" stroke="#2DD4BF" stroke-opacity="0.78" stroke-width="2.2" stroke-linecap="round"/><path d="M 358 288 C 412 288, 442 286, 492 286" fill="none" stroke="#60A5FA" stroke-opacity="0.78" stroke-width="2.2" stroke-linecap="round"/><path d="M 358 384 C 412 384, 442 352, 492 352" fill="none" stroke="#2DD4BF" stroke-opacity="0.78" stroke-width="2.2" stroke-linecap="round"/><path d="M 948 220 C 998 220, 1028 192, 1082 192" fill="none" stroke="#60A5FA" stroke-opacity="0.75" stroke-width="2.2" stroke-linecap="round"/><path d="M 948 286 C 998 286, 1028 288, 1082 288" fill="none" stroke="#60A5FA" stroke-opacity="0.75" stroke-width="2.2" stroke-linecap="round"/><path d="M 948 352 C 998 352, 1028 384, 1082 384" fill="none" stroke="#2DD4BF" stroke-opacity="0.75" stroke-width="2.2" stroke-linecap="round"/>
+    
+        <rect x="56" y="159" width="302" height="72" rx="14" fill="#000000" fill-opacity="0.32"/>
+        <rect x="56" y="156" width="302" height="72" rx="14" fill="#111C31" stroke="#26354F" stroke-width="1.4"/>
+        <circle cx="84" cy="192" r="7" fill="#C85A32"/>
+        <text x="104" y="187" fill="#F1F5F9" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="16" font-weight="650">Claude Code</text>
+        <text x="104" y="207" fill="#94A3B8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.2">hooks.Stop · IDE badge safe</text>
+        <rect x="292" y="172" width="52" height="20" rx="6" fill="#064E3B"/>
+        <text x="318" y="186" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700">CORE</text>
+        
+        <rect x="56" y="255" width="302" height="72" rx="14" fill="#000000" fill-opacity="0.32"/>
+        <rect x="56" y="252" width="302" height="72" rx="14" fill="#111C31" stroke="#26354F" stroke-width="1.4"/>
+        <circle cx="84" cy="288" r="7" fill="#E2E8F0"/>
+        <text x="104" y="283" fill="#F1F5F9" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="16" font-weight="650">Codex</text>
+        <text x="104" y="303" fill="#94A3B8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.2">hooks.Stop · app-server / pool</text>
+        <rect x="292" y="268" width="52" height="20" rx="6" fill="#064E3B"/>
+        <text x="318" y="282" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700">CORE</text>
+        
+        <rect x="56" y="351" width="302" height="72" rx="14" fill="#000000" fill-opacity="0.32"/>
+        <rect x="56" y="348" width="302" height="72" rx="14" fill="#111C31" stroke="#26354F" stroke-width="1.4"/>
+        <circle cx="84" cy="384" r="7" fill="#0F766E"/>
+        <text x="104" y="379" fill="#F1F5F9" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="16" font-weight="650">Antigravity</text>
+        <text x="104" y="399" fill="#94A3B8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.2">Stop · turn-completion · UUID</text>
+        <rect x="292" y="364" width="52" height="20" rx="6" fill="#064E3B"/>
+        <text x="318" y="378" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700">CORE</text>
+        
+        <rect x="1082" y="159" width="302" height="72" rx="14" fill="#000000" fill-opacity="0.32"/>
+        <rect x="1082" y="156" width="302" height="72" rx="14" fill="#111C31" stroke="#26354F" stroke-width="1.4"/>
+        <circle cx="1110" cy="192" r="7" fill="#2563EB"/>
+        <text x="1130" y="187" fill="#F1F5F9" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="16" font-weight="650">Gemini CLI</text>
+        <text x="1130" y="207" fill="#94A3B8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.2">hooks.AfterAgent (preset)</text>
+        <rect x="1308" y="172" width="62" height="20" rx="6" fill="#1E293B"/>
+        <text x="1339" y="186" text-anchor="middle" fill="#93C5FD" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700">PRESET</text>
+        
+        <rect x="1082" y="255" width="302" height="72" rx="14" fill="#000000" fill-opacity="0.32"/>
+        <rect x="1082" y="252" width="302" height="72" rx="14" fill="#111C31" stroke="#26354F" stroke-width="1.4"/>
+        <circle cx="1110" cy="288" r="7" fill="#4F46E5"/>
+        <text x="1130" y="283" fill="#F1F5F9" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="16" font-weight="650">Cursor</text>
+        <text x="1130" y="303" fill="#94A3B8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.2">hooks.stop (preset)</text>
+        <rect x="1308" y="268" width="62" height="20" rx="6" fill="#1E293B"/>
+        <text x="1339" y="282" text-anchor="middle" fill="#93C5FD" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700">PRESET</text>
+        
+        <rect x="1082" y="351" width="302" height="72" rx="14" fill="#000000" fill-opacity="0.32"/>
+        <rect x="1082" y="348" width="302" height="72" rx="14" fill="#111C31" stroke="#26354F" stroke-width="1.4"/>
+        <circle cx="1110" cy="384" r="7" fill="#0D9488"/>
+        <text x="1130" y="379" fill="#F1F5F9" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="16" font-weight="650">OpenCode</text>
+        <text x="1130" y="399" fill="#94A3B8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.2">session.idle plugin (preset)</text>
+        <rect x="1308" y="364" width="62" height="20" rx="6" fill="#1E293B"/>
+        <text x="1339" y="378" text-anchor="middle" fill="#93C5FD" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700">PRESET</text>
+        
+
+    <!-- Central Lease Engine Console -->
+    <rect x="492" y="144" width="456" height="292" rx="18" fill="#000000" fill-opacity="0.32"/>
+    <rect x="492" y="140" width="456" height="292" rx="18" fill="url(#hubBg)" stroke="#2DD4BF" stroke-width="1.6"/>
+    <path d="M 510 140 H 930 Q 948 140 948 158 V 184 H 492 V 158 Q 492 140 510 140 Z" fill="#172542"/>
+    <line x1="492" y1="184" x2="948" y2="184" stroke="#1E293B" stroke-width="1.2"/>
+    <circle cx="516" cy="162" r="5" fill="#10B981"/>
+    <text x="532" y="167" fill="#F1F5F9" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="700">Watchdog Lease Engine</text>
+    <text x="928" y="167" text-anchor="end" fill="#5EEAD4" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11">3-phase lock · TTL 4h</text>
+
+    <text x="520" y="218" fill="#F1F5F9" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="14" font-weight="650">1. Scoped Leases (No Daemons)</text>
+    <text x="520" y="238" fill="#94A3B8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5">--tab | --workspace | --agy-session &lt;uuid&gt;</text>
+
+    <text x="520" y="276" fill="#F1F5F9" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="14" font-weight="650">2. Draft-Safe Delivery Gate</text>
+    <text x="520" y="296" fill="#94A3B8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5">Idle + empty prompt -&gt; wake; busy/draft -&gt; queue</text>
+
+    <text x="520" y="334" fill="#F1F5F9" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', sans-serif" font-size="14" font-weight="650">3. Portable Supervisor Skill &amp; Presets</text>
+    <text x="520" y="354" fill="#94A3B8" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5">SKILL.md · Claude plugin · Cursor · Copilot · Rules</text>
+
+    <rect x="520" y="378" width="400" height="34" rx="8" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+    <text x="720" y="400" text-anchor="middle" fill="#F1F5F9" font-family="ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12">$ agent-watchdog add --workspace "feature-x"</text>
+  </g>
+</svg>

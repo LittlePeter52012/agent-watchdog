@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Isolated regression suite for agent-watchdog.
+
+All tests run against a temporary HOME and a nonexistent CMUX_TUI_CLI so
+neither live user configs nor any running cmux session can ever be touched.
+"""
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = REPO_ROOT / "watchdog" / "agent_watchdog.py"
+BIN = REPO_ROOT / "bin" / "agent-watchdog"
+LOCKED_CMUX = "/nonexistent/agent-watchdog-test-cmux"
+
+
+def isolated_env(home, extra=None):
+    env = {}
+    for k in ("PATH", "LANG", "LC_ALL", "TERM"):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    env["HOME"] = str(home)
+    env["AGENT_WATCHDOG_STATE_DIR"] = str(Path(home) / ".local/state/agent-watchdog")
+    env["CMUX_TUI_CLI"] = LOCKED_CMUX
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_cli(home, *argv, stdin_data=None, extra_env=None, timeout=15):
+    return subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), *argv],
+        input=stdin_data,
+        capture_output=True,
+        text=True,
+        env=isolated_env(home, extra_env),
+        timeout=timeout,
+    )
+
+
+@contextmanager
+def load_mod(home, extra_env=None):
+    saved = os.environ.copy()
+    try:
+        for k in list(os.environ):
+            if k.startswith(("CMUX_", "ACPMUX_", "ANTIGRAVITY_", "AGENT_WATCHDOG_")):
+                os.environ.pop(k, None)
+        os.environ["HOME"] = str(home)
+        os.environ["AGENT_WATCHDOG_STATE_DIR"] = str(Path(home) / ".local/state/agent-watchdog")
+        os.environ["CMUX_TUI_CLI"] = LOCKED_CMUX
+        if extra_env:
+            os.environ.update(extra_env)
+        spec = importlib.util.spec_from_file_location("aw_mod_%d" % time.time_ns(), str(SCRIPT))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        yield mod
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def sample_topo(mod):
+    snap = {
+        "agents": [],
+        "workspaces": [{"id": "ws_1", "name": "work"}],
+        "screens": [{"id": "scr_1", "workspace_id": "ws_1"}],
+        "panes": [{"id": "pane_1", "screen_id": "scr_1"}],
+        "tabs": [
+            {"id": "tab_sup", "pane_id": "pane_1", "name": "sup", "content_id": "term_sup"},
+            {"id": "tab_a", "pane_id": "pane_1", "name": "worker-a", "content_id": "term_a"},
+            {"id": "tab_b", "pane_id": "pane_1", "name": "worker-b", "content_id": "term_b"},
+        ],
+        "terminals": [
+            {"id": "term_sup", "tab_id": "tab_sup", "lifecycle": "running", "cwd": "/tmp/p",
+             "extra": {"agent": "claude"}},
+            {"id": "term_a", "tab_id": "tab_a", "lifecycle": "running", "cwd": "/tmp/p",
+             "extra": {"agent": "codex"}},
+            {"id": "term_b", "tab_id": "tab_b", "lifecycle": "running", "cwd": "/tmp/p",
+             "extra": {"agent": "agy"}},
+        ],
+    }
+    return mod.Topology(snap)
+
+
+class TestIsolationAndCLI(unittest.TestCase):
+    def test_00_cmux_is_isolated(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            rc, _, err = mod.cmux("version")
+            self.assertIsNone(rc)
+            self.assertIn("No such file", err)
+
+    def test_01_version_and_bin_wrapper(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = subprocess.run(
+                [str(BIN), "version"],
+                capture_output=True, text=True,
+                env=isolated_env(td, {"AGENT_WATCHDOG_PYTHON": sys.executable}),
+                timeout=10,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(r.stdout.strip().startswith("agent-watchdog "))
+
+    def test_02_list_json_and_non_blocking_stdin(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = run_cli(td, "list", "--json")
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(json.loads(r.stdout), [])
+            r2 = run_cli(td, "hook", stdin_data="")
+            self.assertEqual(r2.returncode, 0)
+            self.assertEqual(r2.stdout.strip(), "{}")
+
+
+class TestAdaptersInstallUninstall(unittest.TestCase):
+    def test_core_install_idempotent_and_doctor(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            r1 = run_cli(td, "install")
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            doc = run_cli(td, "doctor")
+            self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+            self.assertIn("Claude Code", doc.stdout)
+            self.assertIn("Codex", doc.stdout)
+            self.assertIn("Antigravity", doc.stdout)
+
+            paths = [
+                home / ".claude/settings.json",
+                home / ".codex/hooks.json",
+                home / ".gemini/config/hooks.json",
+            ]
+            before = [p.read_bytes() for p in paths]
+            r2 = run_cli(td, "install")
+            self.assertEqual(r2.returncode, 0)
+            after = [p.read_bytes() for p in paths]
+            self.assertEqual(before, after, "second install must be byte-identical")
+
+    def test_all_six_adapters_dry_run_install_doctor_uninstall(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            # Pre-seed unrelated hooks in Gemini CLI & Cursor to verify preservation.
+            (home / ".gemini").mkdir(parents=True)
+            (home / ".gemini/settings.json").write_text(json.dumps({
+                "hooks": {"AfterAgent": [{"hooks": [{"type": "command", "command": "echo keep-gemini", "timeout": 10000}]}]}
+            }))
+            (home / ".cursor").mkdir(parents=True)
+            (home / ".cursor/hooks.json").write_text(json.dumps({
+                "version": 1,
+                "hooks": {"stop": [{"command": "echo keep-cursor"}]},
+            }))
+
+            # Dry run must not write anything.
+            dry = run_cli(td, "install", "--tools", "all", "--dry-run")
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            self.assertFalse((home / ".claude/settings.json").exists())
+            self.assertFalse((home / ".config/opencode/plugins/agent-watchdog.js").exists())
+
+            # Real install of all 6 adapters.
+            inst = run_cli(td, "install", "--tools", "all")
+            self.assertEqual(inst.returncode, 0, inst.stdout + inst.stderr)
+
+            doc = run_cli(td, "doctor", "--tools", "all")
+            self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+
+            # Check Gemini CLI kept existing hook and added ms-timeout watchdog hook.
+            gdata = json.loads((home / ".gemini/settings.json").read_text())
+            self.assertEqual(len(gdata["hooks"]["AfterAgent"]), 2)
+            self.assertEqual(gdata["hooks"]["AfterAgent"][0]["hooks"][0]["command"], "echo keep-gemini")
+            self.assertEqual(gdata["hooks"]["AfterAgent"][1]["hooks"][0]["timeout"], 5000)
+
+            # Check Cursor kept existing hook and added ours.
+            cdata = json.loads((home / ".cursor/hooks.json").read_text())
+            self.assertEqual(cdata["version"], 1)
+            self.assertEqual(cdata["hooks"]["stop"][0]["command"], "echo keep-cursor")
+            self.assertEqual(len(cdata["hooks"]["stop"]), 2)
+
+            # Check OpenCode managed plugin written.
+            oc_path = home / ".config/opencode/plugins/agent-watchdog.js"
+            self.assertTrue(oc_path.exists())
+            oc_src = oc_path.read_text()
+            self.assertIn("agent-watchdog:managed-plugin", oc_src)
+            self.assertIn("session.idle", oc_src)
+
+            # Adapters JSON reflects all 6 installed.
+            adap = run_cli(td, "adapters", "--json")
+            self.assertEqual(adap.returncode, 0)
+            rows = json.loads(adap.stdout)
+            self.assertEqual(len(rows), 6)
+            self.assertTrue(all(row["installed"] for row in rows))
+
+            # Uninstall all and verify unrelated hooks remain intact.
+            uninst = run_cli(td, "uninstall", "--tools", "all")
+            self.assertEqual(uninst.returncode, 0, uninst.stdout + uninst.stderr)
+            self.assertFalse(oc_path.exists())
+
+            gdata2 = json.loads((home / ".gemini/settings.json").read_text())
+            self.assertEqual(len(gdata2["hooks"]["AfterAgent"]), 1)
+            self.assertEqual(gdata2["hooks"]["AfterAgent"][0]["hooks"][0]["command"], "echo keep-gemini")
+
+            cdata2 = json.loads((home / ".cursor/hooks.json").read_text())
+            self.assertEqual(cdata2["hooks"]["stop"], [{"command": "echo keep-cursor"}])
+
+            doc2 = run_cli(td, "doctor", "--tools", "all")
+            self.assertEqual(doc2.returncode, 1)
+
+    def test_merge_stop_preserves_siblings_in_same_group(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            data = {
+                "hooks": {
+                    "Stop": [
+                        {"hooks": [
+                            {"type": "command", "command": "echo sibling-1"},
+                            {"type": "command", "command": "old agent_watchdog.py hook"},
+                            {"type": "command", "command": "echo sibling-2"},
+                        ]},
+                        {"hooks": [{"type": "command", "command": "old agent_watchdog.py hook"}]},
+                    ]
+                }
+            }
+            self.assertTrue(mod.merge_stop(data))
+            self.assertEqual(len(data["hooks"]["Stop"]), 2)
+            self.assertEqual([h["command"] for h in data["hooks"]["Stop"][0]["hooks"]],
+                             ["echo sibling-1", "echo sibling-2"])
+            self.assertFalse(mod.merge_stop(data))
+
+    def test_opencode_refuses_unmanaged_overwrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            oc = home / ".config/opencode/plugins/agent-watchdog.js"
+            oc.parent.mkdir(parents=True)
+            oc.write_text("// user custom plugin\nexport default {};\n")
+            r = run_cli(td, "install", "--tools", "opencode")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("user custom plugin", oc.read_text())
+            r2 = run_cli(td, "uninstall", "--tools", "opencode")
+            self.assertEqual(r2.returncode, 1)
+            self.assertTrue(oc.exists())
+
+
+class TestDraftDetectionAndWakeup(unittest.TestCase):
+    def test_prompt_cursor_three_tools_and_ide_badge(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+
+            def check(text, row, col=2, visible=True):
+                payload = json.dumps({"cursor_visible": visible, "cursor_row": row, "cursor_col": col, "text": text})
+                with mock.patch.object(mod, "cmux", return_value=(0, payload, "")):
+                    return mod.prompt_cursor("term_sup")
+
+            # Claude Code empty prompt + separator
+            self.assertEqual(check("❯ \n──────────────", 0, 2), 2)
+            # Claude Code with IDE badge (ASCII & CJK & nested brackets)
+            badge_ascii = "❯ [⧉ In app.py] "
+            self.assertEqual(check(badge_ascii + "\n───────", 0, mod.display_width(badge_ascii)),
+                             mod.display_width(badge_ascii))
+            badge_bracket = "❯ [⧉ In [id].tsx] "
+            self.assertEqual(check(badge_bracket + "\n───────", 0, mod.display_width(badge_bracket)),
+                             mod.display_width(badge_bracket))
+            # Pure space draft after IDE badge must be detected as non-empty
+            self.assertIsNone(check(badge_ascii + " \n───────", 0, mod.display_width(badge_ascii) + 1))
+            # Multiline draft separated by 15 blank lines
+            self.assertIsNone(check("❯ \n" + "\n" * 15 + "draft line\n───────", 0, 2))
+            # No separator below -> conservative None (modal/unknown)
+            self.assertIsNone(check("❯ \nConfirm? [y/N]", 0, 2))
+            # Antigravity / Gemini CLI prompt
+            self.assertEqual(check("> \n═══════════", 0, 2), 2)
+            self.assertIsNone(check("> \n\nunsent text\n═══════════", 0, 2))
+            # Codex placeholder presence
+            self.assertEqual(check("› Ask Codex anything...", 0, 2), 2)
+            self.assertIsNone(check("› ", 0, 2))
+            self.assertIsNone(check("› ⠋⠙⠹", 0, 2))
+
+    def test_wake_text_languages_and_batch_merge(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = [{"name": "worker-a", "at": 1700000000, "count": 2}]
+            with load_mod(td, {"AGENT_WATCHDOG_LANG": "en"}) as mod_en:
+                txt_en = mod_en.wake_text(q)
+            self.assertTrue(txt_en.startswith("[Watchdog Wake] "))
+            self.assertIn("worker-a", txt_en)
+            self.assertIn("(2x)", txt_en)
+
+            with load_mod(td, {"AGENT_WATCHDOG_LANG": "zh"}) as mod_zh:
+                txt_zh = mod_zh.wake_text(q)
+            self.assertTrue(txt_zh.startswith("【监军唤醒】"))
+            self.assertIn("共 2 次", txt_zh)
+
+    def test_clear_delivered_preserves_mid_flight_events(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            reg = {"version": 1, "leases": [{
+                "id": "L1",
+                "scope": {"kind": "workspace", "id": "ws_1", "name": "work"},
+                "supervisor": {"terminal": "term_sup", "tab": "tab_sup", "tab_name": "sup"},
+                "created_at": now, "last_activity": now, "ttl": 3600,
+                "queue": [{"terminal": "term_a", "name": "worker-a", "at": now, "count": 2, "seqs": [1, 2]}],
+                "last_event": {}, "seq": 2,
+            }]}
+            snapshot_sent = [{"terminal": "term_a", "name": "worker-a", "at": now, "count": 1, "seqs": [1]}]
+            mod.clear_delivered(reg, "L1", snapshot_sent, now + 1)
+            q = reg["leases"][0]["queue"]
+            self.assertEqual(len(q), 1)
+            self.assertEqual(q[0]["seqs"], [2])
+            self.assertEqual(q[0]["count"], 1)
+            self.assertEqual(reg["leases"][0]["last_delivered"]["names"], ["worker-a"])
+
+
+class TestRegistryAndRouting(unittest.TestCase):
+    def test_corrupt_registry_quarantined_only_under_lock(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            mod.STATE.mkdir(parents=True, exist_ok=True)
+            mod.REG.write_text('{"leases": "not-a-list"}')
+            # Unlocked read must not mutate disk.
+            data = mod.read_registry(quarantine=False)
+            self.assertEqual(data["leases"], [])
+            self.assertTrue(mod.REG.exists())
+            # Locked read quarantines the corrupt file.
+            with mod.registry(write=True) as reg:
+                self.assertEqual(reg["leases"], [])
+            backups = list(mod.STATE.glob("leases.json.corrupt-*"))
+            self.assertEqual(len(backups), 1)
+
+    def test_codex_strong_conflict_never_falls_back_to_weak_match(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            snap = {
+                "agents": [
+                    {"terminal_id": "t1", "extra": {"agent": "codex", "agent_session_id": "sid-1"}},
+                    {"terminal_id": "t2", "extra": {"agent": "codex", "agent_session_id": "sid-1"}},
+                ],
+                "workspaces": [{"id": "ws_1", "name": "w"}],
+                "screens": [{"id": "s1", "workspace_id": "ws_1"}],
+                "panes": [{"id": "p1", "screen_id": "s1"}],
+                "tabs": [
+                    {"id": "tb1", "pane_id": "p1", "name": "c1", "content_id": "t1"},
+                    {"id": "tb2", "pane_id": "p1", "name": "c2", "content_id": "t2"},
+                ],
+                "terminals": [
+                    {"id": "t1", "tab_id": "tb1", "cwd": "/tmp/x",
+                     "extra": {"agent": "codex", "last_output": {"at_ms": int(now * 1000)}}},
+                    {"id": "t2", "tab_id": "tb2", "cwd": "/tmp/other", "extra": {"agent": "codex"}},
+                ],
+            }
+            topo = mod.Topology(snap)
+            hit, reason = topo.resolve_codex("sid-1", "/tmp/x", now)
+            self.assertIsNone(hit)
+            self.assertIn("ambiguous", reason)
+
+    def test_agy_session_validation_and_external_hook_filtering(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            valid_id = "12345678-1234-1234-1234-123456789abc"
+            self.assertTrue(mod.is_uuid(valid_id))
+            self.assertFalse(mod.is_uuid("12345678"))
+            # Uppercase UUID rejected in valid_lease
+            bad_lease = {
+                "id": "abc", "scope": {"kind": "agy_session", "id": valid_id.upper(), "name": "x"},
+                "supervisor": {"terminal": "term_sup"}, "queue": [],
+            }
+            self.assertFalse(mod.valid_lease(bad_lease))
+            good_lease = dict(bad_lease, scope={"kind": "agy_session", "id": valid_id, "name": "x"})
+            self.assertTrue(mod.valid_lease(good_lease))
+
+            # Hook ignores Claude/Codex payloads masquerading without cmux env
+            spawned = []
+            with mock.patch.object(mod, "hook_spawn", side_effect=lambda a: spawned.append(a)):
+                mod.STATE.mkdir(parents=True, exist_ok=True)
+                mod.REG.write_text(json.dumps({"version": 1, "leases": [good_lease]}))
+                with mock.patch.object(mod, "read_stdin", return_value=json.dumps({
+                    "transcript_path": "/home/u/.claude/projects/x.jsonl",
+                    "conversationId": valid_id,
+                }).encode()):
+                    mod.hook()
+                self.assertEqual(spawned, [])
+
+                with mock.patch.object(mod, "read_stdin", return_value=json.dumps({
+                    "conversationId": valid_id,
+                    "hookEventName": "Stop",
+                }).encode()):
+                    mod.hook()
+                self.assertEqual(spawned, [["--agy-session", valid_id]])
+
+    def test_conversation_supervisor_idle_and_draft_checks(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+            def fake_cmux(*args, **kw):
+                if args[:3] == ("--json", "acp", "capabilities"):
+                    return 0, json.dumps({"capabilities": ["session-idle-facts-v1"]}), ""
+                if args[:3] == ("--json", "agent", "ls"):
+                    return 0, json.dumps({"sessions": [{
+                        "sessionId": sid, "status": "idle", "hasDraft": False,
+                        "queued": 0, "pendingPermissions": 0, "heldMessages": [],
+                        "workingBelow": False, "queuePaused": False,
+                    }]}), ""
+                return 1, "", "unexpected"
+
+            with mock.patch.object(mod, "cmux", side_effect=fake_cmux):
+                st, _ = mod.conversation_state(sid)
+                self.assertEqual(st, "idle")
+
+                # Attachment draft triggers busy
+                import hashlib
+                folder = hashlib.sha256(sid.encode()).hexdigest()[:32]
+                draft = mod.DRAFT_ATTACHMENTS / folder / "draft.json"
+                draft.parent.mkdir(parents=True, exist_ok=True)
+                draft.write_text("{}")
+                st2, reason2 = mod.conversation_state(sid)
+                self.assertEqual(st2, "busy")
+                self.assertIn("attachment", reason2)
+
+    def test_worker_three_phase_lock_no_cmux_inside_lock(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            topo = sample_topo(mod)
+            now = time.time()
+            with mod.registry(write=True) as reg:
+                reg["leases"].append({
+                    "id": "L1",
+                    "scope": {"kind": "tab", "id": "tab_a", "name": "worker-a"},
+                    "supervisor": {"terminal": "term_sup", "tab": "tab_sup", "tab_name": "sup",
+                                   "workspace": "ws_1", "workspace_name": "work"},
+                    "created_at": now, "last_activity": now, "ttl": 3600,
+                    "queue": [], "last_event": {}, "seq": 0,
+                })
+
+            in_lock = {"held": False}
+            cmux_in_lock = []
+            sent_texts = []
+            orig_registry = mod.registry
+
+            @contextmanager
+            def tracked_registry(write=False):
+                with orig_registry(write=write) as reg:
+                    in_lock["held"] = True
+                    try:
+                        yield reg
+                    finally:
+                        in_lock["held"] = False
+
+            def fake_cmux(*args, **kw):
+                if in_lock["held"]:
+                    cmux_in_lock.append(args)
+                if args[:3] == ("--json", "agent", "list"):
+                    return 0, json.dumps([{"status": "idle"}]), ""
+                if "screen" in args and "read" in args:
+                    return 0, json.dumps({"cursor_visible": True, "cursor_row": 0, "cursor_col": 2,
+                                          "text": "❯ \n──────────"}), ""
+                if "keys" in args:
+                    return 0, "{}", ""
+                if "send" in args and "--text" in args:
+                    sent_texts.append(args[args.index("--text") + 1])
+                    return 0, "", ""
+                return 0, "{}", ""
+
+            ns = type("Args", (), {
+                "terminal": "term_a", "agent_session": None, "agy_session": None,
+                "session_name": "", "codex_session": None, "cwd": "",
+            })()
+            with mock.patch.object(mod, "snapshot", return_value=topo), \
+                 mock.patch.object(mod, "registry", side_effect=tracked_registry), \
+                 mock.patch.object(mod, "cmux", side_effect=fake_cmux):
+                mod.cmd_worker(ns)
+
+            self.assertEqual(cmux_in_lock, [], "cmux IPC must never execute while holding registry lock")
+            self.assertEqual(len(sent_texts), 1)
+            self.assertIn("worker-a", sent_texts[0])
+            self.assertEqual(mod.read_registry()["leases"][0]["queue"], [])
+
+    def test_tick_ttl_expiry_and_scope_closure(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            topo = sample_topo(mod)
+            now = time.time()
+            reg = {
+                "version": 1,
+                "leases": [
+                    {
+                        "id": "expired",
+                        "scope": {"kind": "tab", "id": "tab_a", "name": "worker-a"},
+                        "supervisor": {"terminal": "term_sup", "tab": "tab_sup", "tab_name": "sup"},
+                        "created_at": now - 500, "last_activity": now - 500, "ttl": 60,
+                        "queue": [], "last_event": {}, "seq": 0,
+                    },
+                    {
+                        "id": "closed_tab",
+                        "scope": {"kind": "tab", "id": "tab_missing", "name": "gone"},
+                        "supervisor": {"terminal": "term_sup", "tab": "tab_sup", "tab_name": "sup"},
+                        "created_at": now, "last_activity": now, "ttl": 3600,
+                        "queue": [], "last_event": {}, "seq": 0,
+                    },
+                    {
+                        "id": "alive",
+                        "scope": {"kind": "tab", "id": "tab_b", "name": "worker-b"},
+                        "supervisor": {"terminal": "term_sup", "tab": "tab_sup", "tab_name": "sup"},
+                        "created_at": now, "last_activity": now, "ttl": 3600,
+                        "queue": [], "last_event": {}, "seq": 0,
+                    },
+                ],
+            }
+            notices = mod.tick(reg, topo, now)
+            self.assertEqual(len(notices), 2)
+            self.assertEqual([x["id"] for x in reg["leases"]], ["alive"])
+
+    def test_install_auto_detects_installed_tools(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / ".claude").mkdir()
+            (home / ".cursor").mkdir()
+            r = run_cli(td, "install", "--tools", "auto")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue((home / ".claude/settings.json").exists())
+            self.assertTrue((home / ".cursor/hooks.json").exists())
+            self.assertFalse((home / ".codex/hooks.json").exists())
+            doc = run_cli(td, "doctor", "--tools", "claude,cursor")
+            self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+
+
+class TestPublicPrivacyHygiene(unittest.TestCase):
+    def test_no_machine_paths_or_secret_tokens(self):
+        forbidden = [
+            "/Users/",
+            "BEGIN PRIVATE KEY",
+            "ghp_",
+            "github_pat_",
+        ]
+        for path in REPO_ROOT.rglob("*"):
+            if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
+                continue
+            if path == Path(__file__).resolve():
+                continue
+            if path.suffix in (".png", ".jpg", ".jpeg", ".webp", ".ico"):
+                continue
+            text = path.read_text(errors="ignore")
+            for token in forbidden:
+                self.assertNotIn(token, text, "forbidden token %r found in %s" % (token, path))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

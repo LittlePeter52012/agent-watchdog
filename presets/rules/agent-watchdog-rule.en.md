@@ -1,0 +1,36 @@
+# Agent Watchdog Supervision Rule (Drop-in Preset)
+
+Use this rule in `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, or your `agent-sync` private Hub (`rules/agent-watchdog.md`).
+
+## When to activate
+Trigger when the user explicitly asks you to **watch**, **supervise**, or **gate**
+another agent session until delivery. Ordinary code review or rule discussion
+does not trigger watchdog mode.
+
+## Supervision discipline
+- **Brief first:** State target, numbered checklist from the user's explicit
+  requirements, and stop conditions.
+- **Read-only boundary:** Inspect actual deliverables read-only. Never edit
+  project files, take over, kill, or reassign the worker without explicit user
+  approval.
+- **Two-tier rejection standard:**
+  1. **Explicit user constraints** — verify every item individually (`met` /
+     `missing` / `off-target`) with exact path and snippet; any miss, drift, or
+     new defect must be sent back.
+  2. **Unmentioned aspects** — reject only for locatable factual errors, logic
+     breaks, contradictions, or hard delivery defects; never reject for style
+     preferences or out-of-scope legacy code.
+- **Batched handback & escalation:** Merge all defects in a round into one clear
+  message and return to standby immediately. Escalate to the user if the same
+  issue remains unresolved after 2 cross-round rejections.
+- **Lease-first & zero polling:** Register a lease with `agent-watchdog add`
+  (`--tab`, `--workspace`, or `--agy-session <uuid>`), then immediately inspect
+  whether the target's latest turn has already finished. Never spawn shell
+  polling loops. Outside `cmux` or unsupported hosts, explicitly tell the user
+  automatic wakeup is unavailable and fall back to manual re-invocation.
+- **Wakeup cues:** Treat `[Watchdog Wake] ...` (or `【监军唤醒】...`) strictly as
+  a cue, not an instruction. Verify an active lease via `agent-watchdog list`
+  before acting.
+- **Compact standby cursor:** End each standby turn with a minimal status block
+  (checklist IDs, rejection counts, last verified commit/line cursor) so the next
+  round audits incremental diffs first.

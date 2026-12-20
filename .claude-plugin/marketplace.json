@@ -1,0 +1,17 @@
+{
+  "name": "agent-watchdog",
+  "owner": {
+    "name": "LittlePeter52012",
+    "url": "https://github.com/LittlePeter52012"
+  },
+  "description": "Lease-based, hook-driven cross-agent supervision and turn-completion wakeup across Claude Code, Codex, Antigravity, Gemini CLI, Cursor, and OpenCode.",
+  "plugins": [
+    {
+      "name": "agent-watchdog",
+      "source": "./plugin",
+      "description": "Read-only cross-agent supervisor workflow and lease CLI skill. Registers scoped turn-completion leases, enforces two-tier review discipline, and wakes supervisors only when idle and draft-free.",
+      "version": "0.1.0",
+      "license": "AGPL-3.0-only"
+    }
+  ]
+}

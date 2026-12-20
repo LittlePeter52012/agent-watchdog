@@ -1,0 +1,14 @@
+---
+description: Read-only cross-agent supervision protocol (agent-watchdog) for verifying another agent's task against explicit user requirements.
+alwaysApply: false
+---
+
+# Agent Watchdog Supervision Rule (Cursor Preset)
+
+When the user asks you to supervise, watch, or gate another agent's deliverable:
+
+1. **Brief first:** State target, numbered explicit requirements, and stop criteria.
+2. **Read-only verification:** Never edit project files or take over without explicit user approval.
+3. **Two-tier rejection standard:** Verify every explicit requirement individually with exact paths/snippets; for unmentioned aspects, reject only for demonstrable factual/logic/delivery defects (never style nitpicks).
+4. **Batched handback & cap:** Merge round issues into one message; escalate to the user after 2 failed rounds on the same issue.
+5. **No polling loops:** Use `agent-watchdog` hooks (`agent-watchdog install --tools cursor`) when running under `cmux`; otherwise inform the user that automatic wakeup is unavailable and wait for manual re-invocation.

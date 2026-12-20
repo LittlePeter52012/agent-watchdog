@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# agent-watchdog — Lease-based cross-agent supervision & turn-completion wakeup CLI
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+ROOT="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
+PY="${AGENT_WATCHDOG_PYTHON:-}"
+if [[ -z "$PY" ]]; then
+  if [[ -x "/usr/bin/python3" ]]; then
+    PY="/usr/bin/python3"
+  else
+    PY="$(command -v python3)"
+  fi
+fi
+
+exec "$PY" -I "$ROOT/watchdog/agent_watchdog.py" "$@"

@@ -1,0 +1,193 @@
+<p align="right">
+  <a href="README.md">English</a> · <strong>简体中文</strong>
+</p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agent-watchdog-hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/readme/agent-watchdog-hero-light.svg">
+  <img alt="agent-watchdog — 基于租约与钩子的跨 Agent 监军工具" src="assets/readme/agent-watchdog-hero-light.svg">
+</picture>
+
+<p align="center">
+  <strong>基于范围租约与轮次结束钩子的跨 AI 编程 Agent 监军工具（零轮询、草稿保护、可迁移智能体预设）。</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/LittlePeter52012/agent-watchdog/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/LittlePeter52012/agent-watchdog?style=flat-square&color=0d9488"></a>
+  <a href="LICENSE"><img alt="AGPL-3.0-only License" src="https://img.shields.io/badge/license-AGPL--3.0--only-22c55e?style=flat-square"></a>
+  <img alt="Python 3.9+ 仅标准库" src="https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-0891b2?style=flat-square">
+  <img alt="macOS 与 Linux" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-64748b?style=flat-square">
+  <img alt="零轮询" src="https://img.shields.io/badge/design-zero%20polling-0f766e?style=flat-square">
+</p>
+
+<p align="center">
+  <a href="#为什么做-agent-watchdog监军">为什么</a> ·
+  <a href="#60-秒快速开始">快速开始</a> ·
+  <a href="#支持的工具与预设矩阵">支持工具</a> ·
+  <a href="#可迁移的监军智能体与规则预设">可迁移智能体</a> ·
+  <a href="#工作原理">工作原理</a> ·
+  <a href="#命令参考">命令参考</a> ·
+  <a href="#本地优先-agent-工具链系列">工具系列</a>
+</p>
+
+---
+
+## 为什么做 agent-watchdog（监军）
+
+让一个 AI 编程 Agent 去盯另一个正在跑长任务的 Agent 时，临时拼凑的做法往往会踩三个坑：
+
+- **后台死循环轮询**：Agent 自己写 `sleep` 脚本盯屏，不仅持续消耗上下文与资源，还容易因为“目标刚结束才启动脚本”而死等漏唤醒。
+- **顶掉用户输入**：盲目向终端敲字会冲掉用户正在编辑的草稿，或打断监军自己正在生成的回复。
+- **验完一轮就收工**：打回修改后监军会话直接结束，目标修完还要靠人工来回催促复验。
+
+`agent-watchdog` 把监督流程变成**按范围租约 + 轮次结束钩子驱动**的轻工具（仅依赖 Python 3.9+ 标准库，**零第三方依赖**，无常驻守护进程）。范围内任一目标结束一轮时，钩子自动唤醒监军；只有在确认监军空闲且输入框无草稿时才投递，否则入队并在监军本轮结束后自动补送。
+
+## 核心特点
+
+| 维度 | `agent-watchdog` 的处理方式 |
+|---|---|
+| **按范围租约** | 支持盯单个 `cmux` 标签（`--tab`）、整个工作区（`--workspace`）或外部 Antigravity 会话（`--agy-session <UUID>`） |
+| **终端与对话双模** | 同时支持 `cmux` 终端监军与原生对话标签监军（校验 `session-idle-facts-v1` 后走 `agent send` 原生投递） |
+| **草稿零打断** | 键入前校验光标、提示符、分隔线/占位语与 `End` 键回读（兼容 Claude Code IDE `[⧉ ...]` 徽章、多行草稿与附件草稿） |
+| **三段式短锁并发** | 登记表短锁 + 每监军独立投递锁 + 序号扣减队列，合并并发唤醒且绝不误删投递期间新到达的事件 |
+| **多工具钩子预设** | 内置 **Claude Code**、**Codex**、**Antigravity**、**Gemini CLI**、**Cursor**、**OpenCode** 6 端适配器，支持 `--dry-run`、改前自动备份与无痕 `uninstall` |
+| **可迁移监军智能体** | 随仓库提供 Claude Code 插件、通用 `SKILL.md`、Claude 只读子代理、Cursor `.mdc`、Copilot 指令与中英文全局规则预设 |
+
+## 60 秒快速开始
+
+**环境要求：** macOS 或 Linux，Bash、Git、Python 3.9+（仅标准库，macOS 自带 `/usr/bin/python3` 即可运行）。自动唤醒依赖 [cmux](https://github.com/manaflow-ai/cmux)；不含 `cmux` 的环境下仍可直接使用可迁移 Skill 与规则预设（自动退回清晰的手工复唤流程，不写轮询脚本）。
+
+### 1. 安装 CLI
+
+```bash
+git clone https://github.com/LittlePeter52012/agent-watchdog.git ~/.local/share/agent-watchdog
+mkdir -p ~/.local/bin
+ln -sf ~/.local/share/agent-watchdog/bin/agent-watchdog ~/.local/bin/agent-watchdog
+export PATH="$HOME/.local/bin:$PATH"   # 如 ~/.local/bin 不在 PATH 中可写入 shell 配置
+```
+
+### 2. 预览并安装轮次结束钩子
+
+```bash
+# 查看全部 6 端适配器与验证级别
+agent-watchdog adapters
+
+# 先只读预览将要修改哪些配置文件
+agent-watchdog install --tools auto --dry-run
+
+# 幂等安装（修改前自动备份原文件，保留既有钩子）
+agent-watchdog install --tools auto
+
+# 自检
+agent-watchdog doctor
+```
+
+### 3. 登记一份监军租约
+
+在监军所在的终端或 `cmux` 对话中运行：
+
+```bash
+agent-watchdog add --tab "feature-worker"
+# 或盯守整个工作区
+agent-watchdog add --workspace "release-prep"
+# 或盯守外部 Antigravity 桌面 App / IDE 会话
+agent-watchdog add --agy-session "12345678-1234-1234-1234-123456789abc" --name "release-check"
+```
+
+查看状态或随时停盯：
+
+```bash
+agent-watchdog list
+agent-watchdog stop
+```
+
+> [!TIP]
+> 设置 `export AGENT_WATCHDOG_LANG=zh` 可启用中文唤醒线索（`【监军唤醒】...`）。
+
+## 支持的工具与预设矩阵
+
+为避免夸大宣传，下表明确区分**真实端到端实测通过**与**已按真实配置格式完成单元测试的扩展预设**：
+
+| 工具 | 适配器 ID | 配置文件 | 钩子事件 | 验证状态与边界 |
+|---|---|---|---|---|
+| **Claude Code** | `claude` | `~/.claude/settings.json` | `hooks.Stop` | **核心 · 真实 E2E 实测**（cmux 终端/对话、IDE 徽章与多行草稿保护） |
+| **Codex** | `codex` | `~/.codex/hooks.json` | `hooks.Stop` | **核心 · 真实 E2E 实测**（终端、`acpmux` 对话池、app-server 三档强证据解析；既有旧会话需重启一次加载新钩子） |
+| **Antigravity** | `antigravity` | `~/.gemini/config/hooks.json` | `agent-watchdog.{Stop, turn-completion}` | **核心 · 真实 E2E 实测**（cmux 终端/对话 + 外部 `--agy-session` UUID） |
+| **Gemini CLI** | `gemini` | `~/.gemini/settings.json` | `hooks.AfterAgent` | **扩展预设 · 配置格式与单测通过**（保留已有钩子、毫秒超时 5000ms；真机 cmux 端到端待更多场景验证） |
+| **Cursor** | `cursor` | `~/.cursor/hooks.json` | `hooks.stop` | **扩展预设 · 配置格式与单测通过**（`version: 1` 格式、保留同类钩子；独立 IDE 面板外需手工复唤） |
+| **OpenCode** | `opencode` | `~/.config/opencode/plugins/agent-watchdog.js` | `event: session.idle` | **扩展预设 · 插件接口与单测通过**（带托管标记的 ESM 插件，拒绝覆盖用户自写文件；真机 TUI 实测待补充） |
+
+## 可迁移的监军智能体与规则预设
+
+即便换工具或脱离 `cmux`，你也可以直接把整套**监军工作协议**（先简报、只读核验、明示硬约束逐条严验 + 未明示仅打硬伤的二分标准、同轮合并交回、同一问题打回 2 次升级交用户、极简状态游标）迁移到任意 AI 编程工具：
+
+- **Claude Code 插件市场**：
+  ```text
+  /plugin marketplace add LittlePeter52012/agent-watchdog
+  /plugin install agent-watchdog@agent-watchdog
+  ```
+- **通用 Agent Skill（`SKILL.md`）**：直接复制到各工具 `skills/` 目录（[`skills/agent-watchdog/SKILL.md`](skills/agent-watchdog/SKILL.md)），或交给 [`agent-sync`](https://github.com/LittlePeter52012/agent-sync) 一键分发。
+- **Claude Code 只读监军子代理**：[`presets/claude-agent/watchdog.md`](presets/claude-agent/watchdog.md)（放入 `~/.claude/agents/watchdog.md`）。
+- **中英文全局规则模板**：[`presets/rules/agent-watchdog-rule.zh-CN.md`](presets/rules/agent-watchdog-rule.zh-CN.md) · [`presets/rules/agent-watchdog-rule.en.md`](presets/rules/agent-watchdog-rule.en.md)。
+- **Cursor 规则预设**：[`presets/cursor/agent-watchdog.mdc`](presets/cursor/agent-watchdog.mdc)。
+- **GitHub Copilot 指令预设**：[`presets/copilot/agent-watchdog.instructions.md`](presets/copilot/agent-watchdog.instructions.md)。
+- **OpenCode 插件预设**：[`presets/opencode-plugin/agent-watchdog.js`](presets/opencode-plugin/agent-watchdog.js)。
+
+## 工作原理
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agent-watchdog-arch-zh-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/readme/agent-watchdog-arch-zh-light.svg">
+  <img alt="agent-watchdog 事件驱动唤醒架构图" src="assets/readme/agent-watchdog-arch-zh-light.svg">
+</picture>
+
+1. **先落盘租约、再查终态**：消除“刚检查时还在跑、登记前两秒刚结束”的漏唤醒窗口。
+2. **极速钩子路径**：无活跃租约时 `<40ms` 返回退出码 0；有租约时只派生一次性后台 worker，绝不卡住宿主 Agent。
+3. **草稿安全门禁**：终端侧核对光标、提示符、分隔线/占位语与 `End` 键回读；对话侧核对 `session-idle-facts-v1`、`hasDraft` 与附件草稿清单，有任何不确定即保守入队并请求关注。
+4. **线索与指令分离**：唤醒语明确标注只是线索，不把外部钩子负载当作写操作指令；监军先跑 `agent-watchdog list` 核对租约再只读验收。
+
+## 命令参考
+
+| 命令 | 说明 |
+|---|---|
+| `agent-watchdog adapters [--json]` | 查看全部 6 端适配器、配置路径、安装状态与验证级别 |
+| `agent-watchdog install [--tools core\|auto\|all\|a,b] [--dry-run]` | 幂等安装轮次结束钩子（支持只读预览与改前自动备份） |
+| `agent-watchdog uninstall [--tools all\|a,b] [--dry-run]` | 仅移除本工具钩子，保留同组/同文件中的其他钩子 |
+| `agent-watchdog doctor [--tools ...]` | 核对钩子状态、程序路径与当前租约数 |
+| `agent-watchdog add --tab <目标> \| --workspace <目标> \| --agy-session <UUID>` | 登记或续期租约（支持 `--ttl`、`--supervisor`、`--name`） |
+| `agent-watchdog list [--json]` | 执行到期/关闭检查并列出租约、待验队列与上次唤醒 |
+| `agent-watchdog stop [--id <租约> \| --all]` | 注销租约（不按 PID 盲杀，避免误伤复用 PID 的进程） |
+| `agent-watchdog tick` | 仅执行到期与范围关闭检查 |
+| `agent-watchdog version` | 显示版本号 |
+
+**环境变量：**
+- `AGENT_WATCHDOG_STATE_DIR`：状态目录（默认 `~/.local/state/agent-watchdog`）
+- `AGENT_WATCHDOG_LANG`：唤醒语语言，`en`（默认）或 `zh`（`【监军唤醒】...`）
+- `AGENT_WATCHDOG_PYTHON`：指定 Python 解释器路径
+
+## 本地优先 Agent 工具链系列
+
+`agent-watchdog` 与另外两个开源小工具共同组成一套**本地优先、零臃肿依赖的多 Agent 协作工具链**：
+
+| 仓库 | 可见性 | 在系列中的定位 |
+|---|---|---|
+| [agent-sync](https://github.com/LittlePeter52012/agent-sync) | 公开 | **配置控制平面**：用一个私有 Hub 跨 8 个 AI 编程工具同步 Skills、MCP 服务与全局规则 |
+| [skill-router](https://github.com/LittlePeter52012/skill-router)（`skrt`） | 公开 | **技能路由引擎**：`<50ms` 检索并路由 300+ 本地 Skills |
+| `agent-watchdog`（本仓库） | 公开 | **跨 Agent 监军工具**：租约 + 钩子自动唤醒、草稿保护与可迁移只读验收工作流 |
+
+三个工具各自独立可用，也能无缝配合：用 `agent-sync` 分发 `agent-watchdog` 的 Skill 与规则预设，用 `skrt` 快速路由调用，用 `agent-watchdog` 跨端监督交付。
+
+## 开发测试与安全
+
+运行全隔离单元测试（临时 `HOME` + 封闭 `cmux`，绝不碰本机真实配置或活跃租约）：
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+安全漏洞报告说明见 [SECURITY.md](SECURITY.md)。
+
+## 开源协议
+
+本项目基于 [GNU Affero General Public License v3](LICENSE)（`AGPL-3.0-only`）开源。
+Copyright © 2026 LittlePeter52012.

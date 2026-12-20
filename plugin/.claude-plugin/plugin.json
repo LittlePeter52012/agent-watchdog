@@ -1,0 +1,22 @@
+{
+  "name": "agent-watchdog",
+  "version": "0.1.0",
+  "description": "Lease-based cross-agent supervision protocol and CLI skill (read-only verification, two-tier rejection discipline, zero shell polling).",
+  "author": { "name": "LittlePeter52012" },
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/LittlePeter52012/agent-watchdog",
+  "keywords": [
+    "ai-agents",
+    "agent-skills",
+    "supervision",
+    "watchdog",
+    "hooks",
+    "cmux",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "gemini-cli",
+    "cursor",
+    "opencode"
+  ]
+}
