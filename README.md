@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <sub><strong><a href="https://littlepeter52012.github.io/agent-toolkit/">Local-First Agent Toolkit</a></strong> · <a href="https://github.com/LittlePeter52012/agent-sync/tree/main/templates/hub">Agent Hub (template)</a> · <a href="https://github.com/LittlePeter52012/agent-sync">agent-sync</a> · <strong>agent-watchdog</strong> · <a href="https://github.com/LittlePeter52012/skill-router">skill-router</a></sub>
+  <sub><strong><a href="https://agenttools.cc/">Local-First Agent Toolkit</a></strong> · <a href="https://github.com/LittlePeter52012/agent-sync/tree/main/templates/hub">Agent Hub (template)</a> · <a href="https://github.com/LittlePeter52012/agent-sync">agent-sync</a> · <strong>agent-watchdog</strong> · <a href="https://github.com/LittlePeter52012/skill-router">skill-router</a></sub>
 </p>
 
 <picture>
