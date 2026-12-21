@@ -1298,6 +1298,63 @@ def _is_empty_input_prompt_line(line):
     return not _is_user_prompt_line(s)
 
 
+SCREEN_DIGEST_PREFIX = "s1:"
+SCREEN_BLOCK_SIZE = 16
+SCREEN_MAX_BLOCKS = 128
+SCREEN_MIN_SUFFIX_BLOCKS = 4
+
+
+def _encode_screen_digest(norm_text, top_clipped):
+    if not norm_text:
+        return ""
+    full = hashlib.sha256(norm_text.encode("utf-8", "replace")).hexdigest()[:16]
+    blocks = []
+    end = len(norm_text)
+    while end >= SCREEN_BLOCK_SIZE and len(blocks) < SCREEN_MAX_BLOCKS:
+        chunk = norm_text[end - SCREEN_BLOCK_SIZE:end]
+        blocks.append(hashlib.sha256(chunk.encode("utf-8", "replace")).hexdigest()[:8])
+        end -= SCREEN_BLOCK_SIZE
+    return "%s%s:%d:%d:%s" % (
+        SCREEN_DIGEST_PREFIX, full, 1 if top_clipped else 0, len(norm_text), "".join(blocks)
+    )
+
+
+def _parse_screen_digest(digest):
+    if not isinstance(digest, str) or not digest.startswith(SCREEN_DIGEST_PREFIX):
+        return None
+    parts = digest.split(":", 4)
+    if len(parts) != 5 or not parts[2].isdigit() or not parts[3].isdigit():
+        return None
+    return (parts[1], int(parts[2]), int(parts[3]), parts[4])
+
+
+def _screen_digest_relation(prev_digest, new_digest):
+    """Compare two screen digests: 'same', 'narrower', 'wider' (viewport top-clip), or 'different'."""
+    if prev_digest == new_digest:
+        return "same"
+    pa = _parse_screen_digest(prev_digest)
+    pb = _parse_screen_digest(new_digest)
+    if not pa or not pb:
+        return "different"
+    ha, clip_a, len_a, blks_a = pa
+    hb, clip_b, len_b, blks_b = pb
+    if len_a == len_b:
+        return "same" if ha == hb else "different"
+    if not (clip_a or clip_b):
+        return "different"
+    n_common = min(len(blks_a), len(blks_b)) // 8
+    if n_common < SCREEN_MIN_SUFFIX_BLOCKS:
+        return "different"
+    if blks_a[:n_common * 8] != blks_b[:n_common * 8]:
+        return "different"
+    return "narrower" if len_b < len_a else "wider"
+
+
+def _digest_tag(digest):
+    parsed = _parse_screen_digest(digest)
+    return parsed[0] if parsed else (digest or "none")
+
+
 def classify_terminal_screen(screen):
     """Purely read-only classification of the latest turn on a terminal screen."""
     rows = [ANSI_RE.sub("", ln) for ln in str(screen.get("text", "")).split("\n")]
@@ -1342,8 +1399,7 @@ def classify_terminal_screen(screen):
     norm_lines = [_normalize_line(ln) for ln in turn_lines]
     norm_lines = [ln for ln in norm_lines if ln]
     norm_text = re.sub(r"\s+", "", DYNAMIC_TIMER_RE.sub("", " ".join(norm_lines)))
-    digest_src = norm_text[-512:] if len(norm_text) > 512 else norm_text
-    digest = hashlib.sha256(digest_src.encode("utf-8", "replace")).hexdigest()[:16] if digest_src else ""
+    digest = _encode_screen_digest(norm_text, top_clipped=(turn_start == 0))
     return {
         "prompt_idle": prompt_idle,
         "active_spinner": active_spinner,
@@ -1572,10 +1628,13 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
         st["last_input_at"] = input_at
     first_result = (prev_status == "unknown" and obs.get("reason_key") in ("agy_done", "claude_done")
                     and obs.get("mtime", now) >= lease.get("created_at", 0))
-    progressed = bool(digest and prev_digest and digest != prev_digest) or first_result or new_input
+    dig_rel = _screen_digest_relation(prev_digest, digest) if (digest and prev_digest) else "different"
+    progressed = bool(digest and prev_digest and dig_rel == "different") or first_result or new_input
     if prev_status == "hook" and status == "idle":
         progressed = True
     if digest and not prev_digest:
+        st["last_digest"] = digest
+    elif not progressed and dig_rel == "wider":
         st["last_digest"] = digest
     if progressed:
         st["last_digest"] = digest
@@ -1600,7 +1659,7 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
             stall_limit = max(stall_limit, EXTENDED_STALL_MIN)
         silent_for = now - st.get("last_progress", now)
         if silent_for >= stall_limit:
-            fp = "%d:stall:%s" % (st.get("epoch", 1), st.get("last_digest") or "none")
+            fp = "%d:stall:%s" % (st.get("epoch", 1), _digest_tag(st.get("last_digest")))
             if st.get("alerted_fp") != fp:
                 st["alerted_fp"] = fp
                 return ("stall", "no substantive progress for %s" % human(silent_for), fp)
@@ -1653,7 +1712,7 @@ def record_hook_arrival(lease, target_id, now, current_rev="", current_digest=""
             fb_dig = st.get("last_fallback_digest") or ""
             same_turn = (
                 (bool(fb_rev) and bool(current_rev) and current_rev == fb_rev)
-                or (bool(fb_dig) and bool(current_digest) and current_digest == fb_dig)
+                or (bool(fb_dig) and bool(current_digest) and _screen_digest_relation(fb_dig, current_digest) != "different")
                 or (not current_rev and not current_digest)
             )
             if same_turn:

@@ -1284,6 +1284,74 @@ class TestLivenessProbeAndExternalSessions(unittest.TestCase):
             self.assertIsNotNone(ev_err)
             self.assertEqual(ev_err[0], "error")
 
+            # Finite-height viewport clipping: 14 CJK+URL lines wrapped at display width 2,
+            # fixed 26-row pane keeping last 25 rows; narrowing 172->72 clips top rows out of viewport.
+            import unicodedata
+
+            def wrap_cjk(line, width):
+                out, cur, w = [], [], 0
+                for ch in line:
+                    cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+                    if w + cw > width and cur:
+                        out.append("".join(cur))
+                        cur, w = [ch], cw
+                    else:
+                        cur.append(ch)
+                        w += cw
+                if cur:
+                    out.append("".join(cur))
+                return out or [""]
+
+            def make_viewport(items, width, max_rows=25):
+                wrapped = []
+                for ln in items:
+                    wrapped.extend(wrap_cjk(ln, width))
+                footer = ["", "─" * width, "> ", "─" * width, "Context 45% used", "cwd ~/demo"]
+                vis = (wrapped + footer)[-max_rows:]
+                pr = next(i for i, l in enumerate(vis) if l == "> ")
+                return {"text": "\n".join(vis), "cursor_row": pr, "cursor_col": 2, "cursor_visible": True}
+
+            items14 = [
+                "项目 %02d 的结果已确认，详情见 https://example.com/detail/%02d，下一项已核对。" % (i, i)
+                for i in range(1, 15)
+            ]
+            for widths in ((172, 72, 72, 172), (72, 172, 72)):
+                lv = {"last_activity": 100}
+                mod.apply_target_observation(lv, target, {"status": "working", "digest": "w", "input_at": 80}, 90, baseline_only=True)
+                mod.record_hook_arrival(lv, "term_a", 100, current_rev="10", current_digest="")
+                lv["last_activity"] = 100
+                for idx, w in enumerate(widths):
+                    t = 120 + idx * 120
+                    cls = mod.classify_terminal_screen(make_viewport(items14, w, 25))
+                    self.assertTrue(cls["prompt_idle"])
+                    obs = {"status": "idle", "reason_key": "term_idle", "digest": cls["digest"], "input_at": 80}
+                    self.assertIsNone(mod.apply_target_observation(lv, target, obs, t))
+                self.assertEqual(lv["last_activity"], 100)
+                self.assertFalse(lv["targets"]["term_a"]["armed"])
+
+            # Real new output appended after narrowing (or middle-line edit) must still trigger missed_hook.
+            lv_real = {"last_activity": 100}
+            mod.apply_target_observation(lv_real, target, {"status": "working", "digest": "w", "input_at": 80}, 90, baseline_only=True)
+            mod.record_hook_arrival(lv_real, "term_a", 100, current_rev="10", current_digest="")
+            lv_real["last_activity"] = 100
+            c_v172 = mod.classify_terminal_screen(make_viewport(items14, 172, 25))
+            c_v72 = mod.classify_terminal_screen(make_viewport(items14, 72, 25))
+            self.assertIsNone(mod.apply_target_observation(lv_real, target, {"status": "idle", "reason_key": "term_idle", "digest": c_v172["digest"], "input_at": 80}, 120))
+            self.assertIsNone(mod.apply_target_observation(lv_real, target, {"status": "idle", "reason_key": "term_idle", "digest": c_v72["digest"], "input_at": 80}, 240))
+            self.assertEqual(lv_real["last_activity"], 100)
+            items15 = items14 + ["项目 15 的结果已确认，详情见 https://example.com/detail/15，下一项已核对。"]
+            c_v72_new = mod.classify_terminal_screen(make_viewport(items15, 72, 25))
+            self.assertIsNone(mod.apply_target_observation(lv_real, target, {"status": "idle", "reason_key": "term_idle", "digest": c_v72_new["digest"], "input_at": 80}, 360))
+            self.assertEqual(lv_real["last_activity"], 360)
+            ev_vnew = mod.apply_target_observation(lv_real, target, {"status": "idle", "reason_key": "term_idle", "digest": c_v72_new["digest"], "input_at": 80}, 480)
+            self.assertIsNotNone(ev_vnew)
+            self.assertEqual(ev_vnew[0], "missed_hook")
+
+            items_mid = list(items14)
+            items_mid[10] = "项目 11 的结果发生变更，详情见 https://example.com/detail/11，待复核。"
+            c_mid = mod.classify_terminal_screen(make_viewport(items_mid, 72, 25))
+            self.assertEqual(mod._screen_digest_relation(c_v172["digest"], c_mid["digest"]), "different")
+
 
 class TestPublicPrivacyHygiene(unittest.TestCase):
     def test_no_machine_paths_or_secret_tokens(self):
