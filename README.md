@@ -115,9 +115,11 @@ agent-watchdog stop
 
 ## Supported agent tools & presets
 
-All six adapters in this public `v0.2.0` package are verified by **27 isolated unit/regression tests** (temporary `HOME`, mocked `cmux`, Python 3.9 & 3.12+, including paths with spaces, sibling-hook preservation, disconnect/missed-hook/stall probing, and external `--claude-session` / `--agy-session` state machines). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
+A temporary cmux workspace also exercised disconnects, queued delivery, late hooks and consecutive turns with simulated terminal output and transcript fixtures. Live model connections were left intact.
 
-| Tool | Adapter ID | Config target | Hook event | Public `v0.2.0` verification & boundary |
+All six adapters in this public `v0.2.1` package are verified by **33 isolated unit/regression tests** (temporary `HOME`, mocked `cmux`, Python 3.9 & 3.12+, including paths with spaces, sibling-hook preservation, disconnect/missed-hook/stall probing, and external `--claude-session` / `--agy-session` state machines). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
+
+| Tool | Adapter ID | Config target | Hook event | Public `v0.2.1` verification & boundary |
 |---|---|---|---|---|
 | **Claude Code** | `claude` | `~/.claude/settings.json` | `hooks.Stop` | **Core · Isolated unit tests passed** (logic migrated from a private `cmux 2.0` workflow live-tested on Claude Code; live E2E of the extracted public package pending) |
 | **Codex** | `codex` | `~/.codex/hooks.json` | `hooks.Stop` | **Core · Isolated unit tests passed** (logic migrated from a private `cmux 2.0` workflow live-tested on Codex + `acpmux` pool; restart existing Codex sessions once after `install`; public live E2E pending) |

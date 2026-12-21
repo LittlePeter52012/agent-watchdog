@@ -2,6 +2,14 @@
 
 All notable changes to `agent-watchdog` are documented here.
 
+## [0.2.1] - 2026-12-21
+
+### Fixed
+- Keep successive turns separate when a completion hook is missing. A late hook after an interruption no longer reports a successful completion or repeats the alert.
+- Detect cancellation markers in Claude Code and Antigravity logs. Read longer final records and ignore trailing accounting, title and compaction events.
+- Recognize idle cmux conversations with no active subagents. Track transcript progress and ignore terminal spinner timers and rotating tips.
+- Clear the worker alarm after each isolated test to prevent an early exit on slower systems.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

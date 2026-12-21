@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,7 @@ def run_cli(home, *argv, stdin_data=None, extra_env=None, timeout=15):
 
 @contextmanager
 def load_mod(home, extra_env=None):
+    handler = signal.getsignal(signal.SIGALRM)
     saved = os.environ.copy()
     try:
         for k in list(os.environ):
@@ -65,6 +67,8 @@ def load_mod(home, extra_env=None):
         spec.loader.exec_module(mod)
         yield mod
     finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, handler)
         os.environ.clear()
         os.environ.update(saved)
 
@@ -1029,6 +1033,175 @@ class TestLivenessProbeAndExternalSessions(unittest.TestCase):
                  }).encode()):
                 mod.hook()
             self.assertEqual(spawned8, [])
+
+
+    def test_fast_turn_after_hook(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            target = {"id": "a"}
+            lease = {}
+            work = {"status": "working", "digest": "before"}
+            idle = {"status": "idle", "digest": "first", "reason_key": "term_idle"}
+            mod.apply_target_observation(lease, target, work, now, baseline_only=True)
+            mod.record_hook_arrival(lease, "a", now + 1, current_digest="first")
+            assert mod.apply_target_observation(lease, target, idle, now + 5) is None
+            mod.apply_target_observation(lease, target, dict(work, digest="next"), now + 8)
+            done = dict(idle, digest="second")
+            assert mod.apply_target_observation(lease, target, done, now + 60) is None
+            event = mod.apply_target_observation(lease, target, done, now + 180)
+            assert event and event[0] == "missed_hook"
+            assert mod.apply_target_observation(lease, target, done, now + 300) is None
+
+            lease = {}
+            mod.apply_target_observation(lease, target, work, now, baseline_only=True)
+            mod.record_hook_arrival(lease, "a", now + 1, current_digest="first")
+            for dt in (240, 360):
+                assert mod.apply_target_observation(lease, target, idle, now + dt) is None
+            assert mod.apply_target_observation(lease, target, done, now + 480) is None
+            assert mod.apply_target_observation(lease, target, done, now + 600)[0] == "missed_hook"
+
+
+    def test_first_read_and_exit(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            target = {"id": "a"}
+            for initial, status, key, expected in (
+                    ("unknown", "error", "claude_error", "error"),
+                    ("unknown", "idle", "agy_done", "missed_hook"),
+                    ("idle", "error", "exited", "error")):
+                lease = {}
+                mod.apply_target_observation(lease, target, {"status": initial}, now, baseline_only=True)
+                result = {"status": status, "reason_key": key, "digest": "" if key == "exited" else "new"}
+                event = mod.apply_target_observation(lease, target, result, now + 120)
+                assert event and event[0] == expected, key
+                assert mod.apply_target_observation(lease, target, result, now + 240) is None
+
+
+    def test_spinner_and_prose(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            def screen(body):
+                return mod.classify_terminal_screen({
+                    "text": body + "\n> \n────", "cursor_row": body.count("\n") + 1,
+                    "cursor_col": 2, "cursor_visible": True,
+                })
+            first = screen("step 1\n⡿  Working... 25s\n└ Tip: Use /help")
+            second = screen("step 1\n⣷  Working... 36s\n└ Tip: Use /diff")
+            assert first["active_spinner"] and second["active_spinner"]
+            assert first["digest"] == second["digest"]
+            assert second["digest"] != screen("step 2\n⣷  Working... 36s")["digest"]
+            assert not screen("Fixed stream disconnected handling, tested API Error detection.")["screen_error"]
+            assert screen("■ stream disconnected before completion")["screen_error"]
+
+
+    def test_cmux_null_working_below(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            row = {"sessionId": "s", "status": "idle", "workingBelow": None,
+                   "subagentsRunning": 0, "turnCount": 1, "transcriptSeq": 10}
+            target = {"id": "conv:s", "session_id": "s", "kind": "conversation"}
+            def read():
+                return mod.observe_target(None, target, time.time())
+            mod.cmux = lambda *args: (0, json.dumps({"sessions": [row]}), "")
+            assert read()["status"] == "idle"
+            row["subagentsRunning"] = 1
+            assert read()["status"] == "working"
+            row.update(subagentsRunning=0, status="working")
+            before = read()
+            row["transcriptSeq"] += 5
+            assert before["digest"] != read()["digest"]
+            row.update(status="idle", **{"lastTurn.status": "failed"})
+            assert read()["status"] == "error"
+
+
+    def test_external_terminal_records(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            sid = "abcdef12-3456-7890-abcd-ef1234567890"
+            logs = mod.AGY_DATA_DIRS[0] / "brain" / sid / ".system_generated/logs"
+            logs.mkdir(parents=True)
+            path = logs / "transcript_full.jsonl"
+            for status in ("CANCELED", "CANCELLED", "DONE"):
+                path.write_text(json.dumps({"type": "PLANNER_RESPONSE", "status": status,
+                                            "content": "x" * 140000}) + "\n")
+                info = mod.agy_session_state(sid)
+                assert info and info["status"] == ("idle" if status == "DONE" else "error")
+            path.rename(logs / "transcript.jsonl")
+            assert mod.agy_session_state(sid)["status"] == "idle"
+
+            proj = mod.CLAUDE_PROJECTS_DIR / "ide"
+            proj.mkdir(parents=True)
+            log = proj / (sid + ".jsonl")
+            def write(*events):
+                with log.open("a") as fh:
+                    for event in events:
+                        fh.write(json.dumps(event) + "\n")
+                return mod.claude_session_state(sid)
+
+            canceled = write({"type": "user", "interruptedByCancel": True},
+                             {"type": "agent-name"}, {"type": "cost-state"})
+            assert canceled["status"] == "error"
+            end = write({"type": "assistant", "uuid": "a1", "message": {"stop_reason": "end_turn"}})
+            assert end["status"] == "idle"
+            now = time.time()
+            lease = {}
+            target = {"id": "c"}
+            mod.apply_target_observation(lease, target, {"status": "working", "digest": "a"}, now, baseline_only=True)
+            mod.record_hook_arrival(lease, "c", now + 1, current_digest=end["digest"])
+            assert mod.apply_target_observation(lease, target, end, now + 201) is None
+            for entry in ({"type": "attachment"}, {"type": "system", "subtype": "stop_hook_summary"},
+                          {"type": "system", "subtype": "turn_duration"}, {"type": "file-history-snapshot"},
+                          {"type": "agent-name"}, {"type": "agent-setting"}, {"type": "custom-title"},
+                          {"type": "continued-in"}, {"type": "system", "subtype": "local_command"},
+                          {"type": "system", "subtype": "compact_boundary"},
+                          {"type": "user", "isCompactSummary": True, "isVisibleInTranscriptOnly": True},
+                          {"type": "system", "subtype": "informational"}):
+                more = write(entry)
+                assert more["status"] == "idle", entry
+                assert more["digest"] == end["digest"], entry
+                assert mod.apply_target_observation(lease, target, more, now + 320) is None
+            next_end = write({"type": "user"}, {"type": "assistant", "uuid": "a2",
+                                                "message": {"stop_reason": "end_turn"}})
+            assert mod.apply_target_observation(lease, target, next_end, now + 420)[0] == "missed_hook"
+            assert write({"type": "api-request"})["status"] == "working"
+            assert write({"type": "user", "message": {"content": "[Request interrupted by user]"}})["status"] == "error"
+            assert write({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}})["status"] == "error"
+            assert write({"type": "assistant", "isAbortedMidStream": True})["status"] == "error"
+            assert write({"type": "assistant", "uuid": "a3", "message": {"stop_reason": "end_turn"}},
+                         {"type": "system", "subtype": "turn_duration"},
+                         {"type": "attachment", "data": "x" * 300000},
+                         {"type": "user", "message": {"content": "<local-command-stdout>ok"}})["status"] == "idle"
+
+
+    def test_late_stop_after_error(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            sid = "11111111-2222-3333-4444-555555555555"
+            proj = mod.CLAUDE_PROJECTS_DIR / "test"
+            proj.mkdir(parents=True)
+            (proj / (sid + ".jsonl")).write_text(json.dumps({"type": "user", "interruptedByCancel": True}))
+            lease = self._make_lease(time.time())
+            lease["scope"] = {"kind": "claude_session", "id": sid, "name": "test"}
+            with mod.registry(write=True) as reg:
+                reg["leases"].append(lease)
+            topo = sample_topo(mod)
+            mod.snapshot = lambda: topo
+            mod.flush_supervisor_batches = lambda *args, **kwargs: []
+            args = mod.argparse.Namespace(terminal=None, claude_session=sid)
+            mod.probe_lease_once(lease["id"], topo, time.time())
+            mod.cmd_worker(args)
+            mod.probe_lease_once(lease["id"], topo, time.time())
+            queue = mod.read_registry()["leases"][0]["queue"]
+            assert [(q.get("kind"), q["count"]) for q in queue] == [("error", 1)]
+            target = {"id": "term_a"}
+            now = time.time()
+            mod.apply_target_observation(lease, target, {"status": "working", "digest": "busy"}, now)
+            error = {"status": "error", "reason_key": "disconnect", "digest": "err", "stream_rev": "5"}
+            assert mod.apply_target_observation(lease, target, error, now + 1)[0] == "error"
+            assert not mod.record_hook_arrival(lease, "term_a", now + 5, current_rev="5")
+            assert mod.record_hook_arrival(lease, "term_a", now + 10, current_rev="8")
+            finished = {"status": "idle", "reason_key": "claude_done", "mtime": now + 11, "digest": "result"}
+            mod.apply_target_observation(lease, target, {"status": "working", "digest": "next"}, now + 10.5)
+            assert mod.apply_target_observation(lease, target, finished, now + 11.1) is None
+            assert mod.record_hook_arrival(lease, "term_a", now + 11.5, current_digest="result")
+            assert mod.apply_target_observation(lease, target, finished, now + 131) is None
+            assert mod.apply_target_observation(lease, target, dict(finished, digest="new"), now + 251)[0] == "missed_hook"
 
 
 class TestPublicPrivacyHygiene(unittest.TestCase):

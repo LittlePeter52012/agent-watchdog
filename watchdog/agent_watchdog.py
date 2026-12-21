@@ -229,11 +229,11 @@ DYNAMIC_TIMER_RE = re.compile(
     r"|\b\d+h\s*\d+m(?:\s*\d+s)?\b|\b\d+m\s*\d+s\b|\b\d{1,2}:\d{2}(?::\d{2})?\b"
 )
 STATUS_BAR_RE = re.compile(
-    r"(?:Context\s+\d+%\s+used|←\s*for\s+agents|ctx\s+[█░]+|^\s*cwd\s+~?/|^\s*\d+\s+warnings?\b)",
+    r"(?:Context\s+\d+%\s+used|←\s*for\s+agents|ctx\s+[█░]+|^\s*cwd\s+~?/|^\s*\d+\s+warnings?\b|^\s*└\s*Tip:)",
     re.IGNORECASE,
 )
 ACTIVE_SPINNER_RE = re.compile(
-    r"(?:(?:esc|ctrl\+c)\s+to\s+interrupt|compacting\s+context|working\s*\(\s*\d|thinking\s*\(\s*\d|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✶✳✢✽✻]\s+\S)",
+    r"(?:(?:esc|ctrl\+c)\s+to\s+interrupt|compacting\s+context|working\s*\(\s*\d|thinking\s*\(\s*\d|^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✳✢✽✻]\s+\S)",
     re.IGNORECASE,
 )
 LONG_GRACE_RE = re.compile(
@@ -241,6 +241,7 @@ LONG_GRACE_RE = re.compile(
     re.IGNORECASE,
 )
 ERROR_BANNER_RE = re.compile(
+    r"^\s*(?:[■⎿✕✖⚠●×!❌⏺]\s*)*(?:(?:error|unexpected error|network error):\s*)?"
     r"(?:stream\s+disconnected(?:\s+before\s+completion)?|transport\s+error|error\s+decoding\s+response\s+body"
     r"|connection\s+reset|connection\s+error|econnreset|econnrefused|etimedout|broken\s+pipe|failed\s+to\s+reconnect"
     r"|fetch\s+failed|socket\s+hang\s+up|request\s+timed\s+out|could\s+not\s+connect|stream\s+ended\s+unexpectedly"
@@ -256,7 +257,8 @@ CLAUDE_PROJECTS_DIR = Path.home() / ".claude/projects"
 CLAUDE_BOOKKEEPING_TYPES = {
     "cost-state", "last-prompt", "api-request-route", "attachment",
     "atis-latch", "tools-used", "ai-title", "mode", "permission-mode",
-    "queue-operation",
+    "queue-operation", "agent-name", "agent-setting", "custom-title",
+    "file-history-snapshot", "continued-in",
 }
 
 CLAUDE_SETTINGS = Path.home() / ".claude/settings.json"
@@ -600,29 +602,34 @@ def agy_session_title(sid):
 def agy_session_state(sid):
     """Structured read-only status of an external Antigravity session from transcript_full.jsonl."""
     for base in AGY_DATA_DIRS:
-        path = base / "brain" / sid / ".system_generated/logs/transcript_full.jsonl"
-        if not path.is_file():
+        folder = base / "brain" / sid / ".system_generated/logs"
+        for filename in ("transcript_full.jsonl", "transcript.jsonl"):
+            path = folder / filename
+            try:
+                st = path.stat()
+                with path.open("rb") as fh:
+                    for size in (65536, 262144, 1048576):
+                        start = max(0, st.st_size - size)
+                        fh.seek(start)
+                        tail = fh.read(size).rstrip()
+                        if not start or b"\n" in tail:
+                            break
+                    else:
+                        continue
+                last = json.loads(tail.rsplit(b"\n", 1)[-1])
+            except (OSError, ValueError):
+                continue
+            if isinstance(last, dict):
+                break
+        else:
             continue
-        try:
-            st = path.stat()
-            with path.open("rb") as fh:
-                fh.seek(max(0, st.st_size - 65536))
-                tail = fh.read().decode("utf-8", "replace")
-            lines = [ln for ln in tail.splitlines() if ln.strip()]
-            if not lines:
-                return None
-            last = json.loads(lines[-1])
-        except Exception:
-            return None
-        if not isinstance(last, dict):
-            return None
         step = last.get("step_index")
         step_str = "step %s" % step if step is not None else "last step"
         t = str(last.get("type") or "")
         status = str(last.get("status") or "")
         when = clock(st.st_mtime)
         digest = hashlib.sha256(("%d:%s:%s:%s" % (st.st_size, step, t, status)).encode()).hexdigest()[:16]
-        if t == "ERROR_MESSAGE" or last.get("error") or status.upper() in ("ERROR", "FAILED", "CANCELLED"):
+        if t == "ERROR_MESSAGE" or last.get("error") or status.upper() in ("ERROR", "FAILED", "CANCELED", "CANCELLED"):
             err_msg = clean_name(str(last.get("error") or last.get("message") or status or t or "error"), 70)
             return {
                 "status": "error", "reason": "transcript error (%s: %s)" % (step_str, err_msg),
@@ -631,7 +638,7 @@ def agy_session_state(sid):
             }
         if t == "PLANNER_RESPONSE" and status == "DONE" and not last.get("tool_calls"):
             return {
-                "status": "idle", "reason": "completed in transcript (%s) without hook" % step_str,
+                "status": "idle", "reason": "completed in transcript (%s)" % step_str,
                 "reason_key": "agy_done", "digest": digest, "when": when, "step_str": step_str,
                 "mtime": st.st_mtime, "long_grace": False,
             }
@@ -703,7 +710,7 @@ def claude_session_state(sid):
     try:
         st = path.stat()
         with path.open("rb") as fh:
-            fh.seek(max(0, st.st_size - 131072))
+            fh.seek(max(0, st.st_size - 524288))
             tail = fh.read().decode("utf-8", "replace")
         lines = [ln for ln in tail.splitlines() if ln.strip()]
         if not lines:
@@ -712,22 +719,39 @@ def claude_session_state(sid):
         return None
     when = clock(st.st_mtime)
     meaningful = None
-    meaningful_idx = -1
+    terminal_summary = None
     tail_slice = lines[-80:]
-    for idx in range(len(tail_slice) - 1, -1, -1):
+    for line in reversed(tail_slice):
         try:
-            d = json.loads(tail_slice[idx])
+            d = json.loads(line)
         except Exception:
             continue
         if not isinstance(d, dict):
             continue
         t = str(d.get("type") or "")
         sub = str(d.get("subtype") or "")
-        if t in CLAUDE_BOOKKEEPING_TYPES or (t == "system" and sub == "away_summary"):
+        if t in CLAUDE_BOOKKEEPING_TYPES or (t == "system" and sub in (
+                "away_summary", "informational", "local_command", "compact_boundary")):
             continue
+        if t == "user" and not d.get("interruptedByCancel"):
+            content = d["message"].get("content") if isinstance(d.get("message"), dict) else None
+            if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict):
+                content = content[0].get("text")
+            if content in ("[Request interrupted by user]", "[Request interrupted by user for tool use]"):
+                d["interruptedByCancel"] = True
+            elif d.get("isCompactSummary") or d.get("isVisibleInTranscriptOnly") or (
+                    isinstance(content, str) and content.startswith((
+                        "<local-command-caveat>", "<local-command-stdout>", "<local-command-stderr>", "<command-name>"))):
+                continue
+        if t == "system" and sub in ("turn_duration", "stop_hook_summary"):
+            terminal_summary = d
+            continue
+        if terminal_summary and not (t == "assistant" and isinstance(d.get("message"), dict)
+                                     and d["message"].get("stop_reason") in ("end_turn", "stop_sequence", "max_tokens")):
+            break
         meaningful = d
-        meaningful_idx = idx
         break
+    meaningful = meaningful or terminal_summary
     if meaningful is None:
         return None
     t = str(meaningful.get("type") or "")
@@ -736,9 +760,16 @@ def claude_session_state(sid):
     sr = str(msg.get("stop_reason") or "")
     # Digest is derived strictly from the meaningful record (never raw file size) so trailing
     # bookkeeping lines like cost-state / away_summary cannot fake progress or re-trigger alerts.
-    ident = str(meaningful.get("uuid") or meaningful.get("timestamp") or meaningful.get("requestId") or meaningful_idx)
+    ident = (meaningful.get("uuid") or meaningful.get("timestamp") or meaningful.get("requestId")
+             or json.dumps(meaningful, sort_keys=True))
     digest = hashlib.sha256(("%s:%s:%s:%s:%s" % (
         t, sub, sr, ident, str(meaningful.get("error") or ""))).encode()).hexdigest()[:16]
+    if meaningful.get("interruptedByCancel") or meaningful.get("isAbortedMidStream"):
+        return {
+            "status": "error", "reason": "Claude session interrupted",
+            "reason_key": "claude_canceled", "digest": digest, "when": when,
+            "mtime": st.st_mtime, "long_grace": False,
+        }
     if meaningful.get("isApiErrorMessage") or meaningful.get("error") or (t == "system" and "err" in sub.lower()):
         err_msg = clean_name(str(meaningful.get("error") or sub or "API/network error"), 70)
         return {
@@ -750,7 +781,7 @@ def claude_session_state(sid):
         t == "assistant" and sr in ("end_turn", "stop_sequence", "max_tokens")
     ):
         return {
-            "status": "idle", "reason": "completed in Claude transcript (%s) without hook" % (sub or sr),
+            "status": "idle", "reason": "completed in Claude transcript (%s)" % (sub or sr),
             "reason_key": "claude_done", "digest": digest, "when": when,
             "mtime": st.st_mtime, "long_grace": False,
         }
@@ -1145,7 +1176,7 @@ def wake_text(queue):
             when = clock(item["at"])
             if kind == "error":
                 has_alert = True
-                text = "%s 于 %s 疑似断连/异常（%s），未收到结束钩子" % (item["name"], when, reason or "错误中断")
+                text = "%s 于 %s 疑似断连/异常（%s）" % (item["name"], when, reason or "错误中断")
             elif kind == "missed_hook":
                 has_alert = True
                 text = "%s 于 %s 已转空闲/完成（%s），未收到结束钩子" % (item["name"], when, reason or "空闲提示符")
@@ -1167,7 +1198,7 @@ def wake_text(queue):
         when = clock(item["at"])
         if kind == "error":
             has_alert = True
-            text = "%s disconnected/errored at %s (%s, no hook)" % (item["name"], when, reason or "abnormal stop")
+            text = "%s disconnected/errored at %s (%s)" % (item["name"], when, reason or "abnormal stop")
         elif kind == "missed_hook":
             has_alert = True
             text = "%s appears idle/done at %s (%s, no hook)" % (item["name"], when, reason or "idle prompt")
@@ -1250,6 +1281,8 @@ def _normalize_line(line):
     text = ANSI_RE.sub("", line)
     if STATUS_BAR_RE.search(text):
         return ""
+    if SPINNER_CHARS_RE.match(text.lstrip()):
+        text = re.sub(r"\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+s\s*$", "", text)
     text = SPINNER_CHARS_RE.sub("", text)
     text = DYNAMIC_TIMER_RE.sub("", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -1302,7 +1335,9 @@ def classify_terminal_screen(screen):
 
     screen_error = last_error_line if (last_error_idx >= 0 and last_error_idx > last_spinner_idx) else ""
     active_spinner = (last_spinner_idx >= 0 and not screen_error)
-    long_grace = bool(LONG_GRACE_RE.search("\n".join(tail[-12:])))
+    long_grace = bool(LONG_GRACE_RE.search("\n".join(tail[-12:]))) or any(
+        re.search(r"\bxhigh\b", ln, re.I) and STATUS_BAR_RE.search(ln) for ln in rows[-8:]
+    )
 
     norm_lines = [_normalize_line(ln) for ln in tail]
     norm_lines = [ln for ln in norm_lines if ln]
@@ -1393,7 +1428,8 @@ def observe_target(topo, target, now):
         return info
     if kind == "conversation":
         sid = target["session_id"]
-        fields = "sessionId,status,hasDraft,queued,pendingPermissions,heldMessages,workingBelow,queuePaused"
+        fields = ("sessionId,status,queued,pendingPermissions,heldMessages,workingBelow,"
+                  "subagentsRunning,turnCount,transcriptSeq,lastTurn.status")
         rc, out, _ = cmux("--json", "agent", "ls", "--machine", "local", sid, "--all", "--fields", fields)
         data = jload(out) if rc == 0 else None
         rows = data.get("sessions") if isinstance(data, dict) else None
@@ -1403,6 +1439,7 @@ def observe_target(topo, target, now):
         st = str(row.get("status") or "").lower()
         digest = hashlib.sha256(json.dumps({
             "status": st, "workingBelow": row.get("workingBelow"), "queued": row.get("queued"),
+            "turn": row.get("turnCount"), "seq": row.get("transcriptSeq"),
             "pendingPermissions": row.get("pendingPermissions"),
             "held": len(row.get("heldMessages") or []),
         }, sort_keys=True).encode()).hexdigest()[:16]
@@ -1415,8 +1452,13 @@ def observe_target(topo, target, now):
         if (row.get("pendingPermissions") or 0) > 0:
             return {"status": "error", "reason": "waiting for permission approval", "reason_key": "permission",
                     "digest": digest, "long_grace": False}
-        if st in ("idle", "ready") and row.get("workingBelow") is False:
-            return {"status": "idle", "reason": "conversation idle without hook", "reason_key": "conv_idle",
+        below = row.get("workingBelow")
+        if (st in ("idle", "ready") and not row.get("subagentsRunning")
+                and (below is False or (below is None and row.get("subagentsRunning") == 0))):
+            if row.get("lastTurn.status") in ("error", "failed", "cancelled", "canceled"):
+                return {"status": "error", "reason": "last turn failed or canceled", "reason_key": "conv_error",
+                        "digest": digest, "long_grace": False}
+            return {"status": "idle", "reason": "conversation idle", "reason_key": "conv_idle",
                     "digest": digest, "long_grace": False}
         return {"status": "working", "reason": st or "working", "reason_key": "working",
                 "digest": digest, "long_grace": False}
@@ -1438,11 +1480,13 @@ def observe_target(topo, target, now):
     out_ms = term.get("extra", {}).get("last_output", {}).get("at_ms")
     out_age = (now - int(out_ms) / 1000.0) if out_ms else None
     stream_rev = str(term.get("stream_revision") or (out_ms or ""))
+    input_ms = (term.get("extra", {}).get("last_input") or {}).get("at_ms")
+    input_at = int(input_ms) / 1000.0 if str(input_ms).isdigit() else 0
     rc, out, _ = cmux("--json", "terminal", tid, "screen", "read", "--details")
     screen = jload(out) if rc == 0 else None
     if not isinstance(screen, dict):
         if ag_state in ("idle", "done") and ps_state in (None, "idle"):
-            return {"status": "idle", "reason": "agent idle without hook", "reason_key": "agent_idle",
+            return {"status": "idle", "reason": "agent idle", "reason_key": "agent_idle",
                     "digest": "", "stream_rev": stream_rev, "long_grace": False}
         return {"status": "unknown", "reason": "", "reason_key": "unknown",
                 "digest": "", "stream_rev": stream_rev, "long_grace": False}
@@ -1456,9 +1500,9 @@ def observe_target(topo, target, now):
         (cls["prompt_idle"] and (out_age is None or out_age >= 5))
         or (ag_state in ("idle", "done") and ps_state in (None, "idle"))
     ):
-        reason = "idle prompt without hook" if cls["prompt_idle"] else "agent idle without hook"
+        reason = "idle prompt" if cls["prompt_idle"] else "agent idle"
         return {"status": "idle", "reason": reason, "reason_key": "term_idle",
-                "digest": cls["digest"], "stream_rev": stream_rev, "long_grace": False}
+                "digest": cls["digest"], "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
     if cls["active_spinner"] or ag_state == "working" or ps_state == "busy":
         return {"status": "working", "reason": "working", "reason_key": "working",
                 "digest": cls["digest"], "stream_rev": stream_rev, "long_grace": cls["long_grace"]}
@@ -1501,10 +1545,19 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
 
     st = targets[tid]
     if status == "unknown":
+        st["idle_strikes"] = 0
         return None
 
+    prev_status = st.get("last_status")
     prev_digest = st.get("last_digest") or ""
-    progressed = bool(digest and prev_digest and digest != prev_digest)
+    if prev_status == "hook" and status == "idle" and obs.get("input_at", 0) <= st.get("last_hook_at", 0):
+        st.update(last_status="idle", last_digest=digest)
+        return None
+    first_result = (prev_status == "unknown" and obs.get("reason_key") in ("agy_done", "claude_done")
+                    and obs.get("mtime", now) >= lease.get("created_at", 0))
+    progressed = bool(digest and prev_digest and digest != prev_digest) or first_result
+    if prev_status == "hook" and status == "idle":
+        progressed = True
     if digest and not prev_digest:
         st["last_digest"] = digest
     if progressed:
@@ -1537,24 +1590,26 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
         return None
 
     if status == "error":
-        if not st.get("armed") and not progressed:
+        if prev_status == "error" and not st.get("armed") and not progressed:
             return None
         fp = "%d:error:%s" % (st.get("epoch", 1), obs.get("reason_key", "error"))
         if st.get("alerted_fp") != fp:
             st["alerted_fp"] = fp
             st["idle_strikes"] = 0
+            if stream_rev:
+                st["last_fallback_rev"] = stream_rev
+                st["last_fallback_at"] = now
             return ("error", obs.get("reason", "error"), fp)
         return None
 
     if status == "idle":
         if not st.get("armed"):
             return None
-        if now - st.get("last_hook_at", 0) < LATE_HOOK_GRACE:
-            st["armed"] = False
-            st["idle_strikes"] = 0
-            return None
         st["idle_strikes"] = st.get("idle_strikes", 0) + 1
-        needed = 1 if obs.get("reason_key") in ("agy_done", "claude_done") else 2
+        # A transcript can finish just before its Stop worker runs.
+        external = obs.get("reason_key") in ("agy_done", "claude_done")
+        fresh = "mtime" in obs and now - obs["mtime"] < DEDUPE_SECONDS
+        needed = 1 if external and not fresh else 2
         if st["idle_strikes"] < needed:
             return None
         fp = "%d:missed_hook:%s" % (st.get("epoch", 1), obs.get("reason_key", "idle"))
@@ -1575,7 +1630,7 @@ def record_hook_arrival(lease, target_id, now, current_rev="", current_digest=""
     targets = lease.setdefault("targets", {})
     st = targets.get(target_id)
     if st is not None:
-        if (not st.get("armed") and st.get("last_fallback_at")
+        if ((not st.get("armed") or st.get("last_status") == "error") and st.get("last_fallback_at")
                 and now - st["last_fallback_at"] < LATE_HOOK_GRACE):
             fb_rev = st.get("last_fallback_rev") or ""
             fb_dig = st.get("last_fallback_digest") or ""
@@ -1590,6 +1645,8 @@ def record_hook_arrival(lease, target_id, now, current_rev="", current_digest=""
         st["armed"] = False
         st["idle_strikes"] = 0
         st["last_hook_at"] = now
+        st["last_status"] = "idle" if current_digest else "hook"
+        st["last_digest"] = current_digest
         st["epoch"] = st.get("epoch", 1) + 1
         st["alerted_fp"] = ""
         st.pop("last_fallback_at", None)
@@ -1598,9 +1655,9 @@ def record_hook_arrival(lease, target_id, now, current_rev="", current_digest=""
     else:
         targets[target_id] = {
             "baseline_digest": "",
-            "last_digest": "",
+            "last_digest": current_digest,
             "last_progress": now,
-            "last_status": "idle",
+            "last_status": "idle" if current_digest else "hook",
             "armed": False,
             "epoch": 2,
             "idle_strikes": 0,
@@ -1900,7 +1957,8 @@ def worker_timeout(*_):
 def cmd_worker(args):
     signal.signal(signal.SIGALRM, worker_timeout)
     signal.alarm(WORKER_SECONDS)
-    if not read_registry()["leases"]:
+    initial = read_registry()
+    if not initial["leases"]:
         return
     topo = snapshot()
     if topo is None:
@@ -1963,6 +2021,17 @@ def cmd_worker(args):
                 return
     if me and me.get("kind") == "conversation":
         term = me["id"]
+    obs = {}
+    if me and me["id"] not in supervisor_terminals(initial) and any(
+            in_scope(lease, me) for lease in initial["leases"]):
+        if me["id"] in topo.terms:
+            tm = topo.terms[me["id"]]
+            output = (tm.get("extra") or {}).get("last_output") or {}
+            obs["stream_rev"] = str(tm.get("stream_revision") or output.get("at_ms") or "")
+        else:
+            obs = observe_target(topo, me, time.time())
+    cur_rev = obs.get("stream_rev", "")
+    cur_dig = obs.get("digest", "") if obs.get("status") == "idle" else ""
     now = time.time()
 
     # Phase 1: short registry lock only; no external IPC inside lock.
@@ -1983,17 +2052,12 @@ def cmd_worker(args):
                 event_info = me
                 if lease["scope"]["kind"] in ("agy_session", "claude_session") and lease["scope"].get("name"):
                     event_info = dict(me, tab_name=lease["scope"]["name"])
-                cur_rev = ""
-                cur_dig = ""
-                if event_info.get("kind") == "agy_session":
-                    _st = agy_session_state(event_info["session_id"])
-                    cur_dig = _st["digest"] if _st else ""
-                elif event_info.get("kind") == "claude_session":
-                    _st = claude_session_state(event_info["session_id"])
-                    cur_dig = _st["digest"] if _st else ""
-                elif event_info["id"] in topo.terms:
-                    _tm = topo.terms[event_info["id"]]
-                    cur_rev = str(_tm.get("stream_revision") or (_tm.get("extra", {}).get("last_output", {}).get("at_ms") or ""))
+                if obs.get("status") == "error":
+                    event = apply_target_observation(lease, event_info, obs, now)
+                    lease["targets"][me["id"]]["last_hook_at"] = now
+                    if event and enqueue(reg, lease, event_info, now, *event):
+                        batches.setdefault(lease["supervisor"]["terminal"], []).append(copy.deepcopy(lease))
+                    continue
                 if not record_hook_arrival(lease, event_info["id"], now, current_rev=cur_rev, current_digest=cur_dig):
                     log("lease %s: late hook for %s suppressed (already woken by fallback probe)" % (
                         lease["id"], clean_name(event_info["tab_name"]) or event_info["id"][:12]))
