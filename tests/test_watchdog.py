@@ -1353,6 +1353,70 @@ class TestLivenessProbeAndExternalSessions(unittest.TestCase):
             self.assertEqual(mod._screen_digest_relation(c_v172["digest"], c_mid["digest"]), "different")
 
 
+    def test_agy_network_error_banner_and_prose_guard(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            topo = sample_topo(mod)
+            topo.terms["term_a"]["extra"]["last_output"] = {"at_ms": int((now - 60) * 1000)}
+            topo.terms["term_a"]["extra"]["last_input"] = {"at_ms": int((now - 90) * 1000)}
+            target = {"id": "term_a", "kind": "terminal"}
+
+            def make_scr(body):
+                lines = body.split("\n") + ["", "> ", "─" * 60]
+                return {"text": "\n".join(lines), "cursor_row": len(lines) - 2, "cursor_col": 2, "cursor_visible": True}
+
+            err_scr = make_scr(
+                "❯ check report\n"
+                "⚠ There was a network issue connecting to the server, please try again.\n"
+                "Error ID: 00000000-0000-0000-0000-000000000001"
+            )
+            err_scr_fe0f = make_scr(
+                "❯ check report\n"
+                "⚠️ There was a network issue connecting to the server, please try again.\n"
+                "Error ID: 00000000-0000-0000-0000-000000000002"
+            )
+            prose_scr = make_scr(
+                "❯ explain fix\n"
+                "Handled quoted banner '⚠ There was a network issue connecting to the server, please try again.' cleanly."
+            )
+            resumed_scr = make_scr(
+                "⚠ There was a network issue connecting to the server, please try again.\n"
+                "Error ID: 00000000-0000-0000-0000-000000000001\n"
+                "❯ please continue\n"
+                "All checks completed cleanly."
+            )
+
+            cur_screen = [err_scr]
+            mod.cmux = lambda *args: (0, json.dumps(cur_screen[0]), "")
+
+            obs1 = mod.observe_target(topo, target, now)
+            self.assertEqual(obs1["status"], "error")
+            self.assertEqual(obs1["reason_key"], "disconnect")
+            cur_screen[0] = err_scr_fe0f
+            obs_fe0f = mod.observe_target(topo, target, now)
+            self.assertEqual(obs_fe0f["status"], "error")
+
+            lease = {"last_activity": now - 30}
+            mod.apply_target_observation(lease, target, {"status": "working", "digest": "w0", "input_at": now - 90}, now - 30, baseline_only=True)
+            ev1 = mod.apply_target_observation(lease, target, obs1, now)
+            self.assertIsNotNone(ev1)
+            self.assertEqual(ev1[0], "error")
+            self.assertIsNone(mod.apply_target_observation(lease, target, obs1, now + 120))
+
+            cur_screen[0] = resumed_scr
+            topo.terms["term_a"]["extra"]["last_input"] = {"at_ms": int((now + 150) * 1000)}
+            obs_next = mod.observe_target(topo, target, now + 240)
+            self.assertEqual(obs_next["status"], "idle")
+            self.assertIsNone(mod.apply_target_observation(lease, target, obs_next, now + 240))
+            ev_next = mod.apply_target_observation(lease, target, obs_next, now + 360)
+            self.assertIsNotNone(ev_next)
+            self.assertEqual(ev_next[0], "missed_hook")
+
+            cur_screen[0] = prose_scr
+            obs_prose = mod.observe_target(topo, target, now + 480)
+            self.assertEqual(obs_prose["status"], "idle")
+
+
 class TestPublicPrivacyHygiene(unittest.TestCase):
     def test_no_machine_paths_or_secret_tokens(self):
         forbidden = [

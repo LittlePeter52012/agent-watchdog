@@ -241,8 +241,9 @@ LONG_GRACE_RE = re.compile(
     re.IGNORECASE,
 )
 ERROR_BANNER_RE = re.compile(
-    r"^\s*(?:[■⎿✕✖⚠●×!❌⏺]\s*)*(?:(?:error|unexpected error|network error):\s*)?"
+    r"^\s*(?:[■⎿✕✖⚠●×!❌⏺]\ufe0f?\s*)*(?:(?:error|unexpected error|network error):\s*)?"
     r"(?:stream\s+disconnected(?:\s+before\s+completion)?|transport\s+error|error\s+decoding\s+response\s+body"
+    r"|there\s+was\s+a\s+network\s+issue(?:\s+connecting\s+to\s+the\s+server)?"
     r"|connection\s+reset|connection\s+error|econnreset|econnrefused|etimedout|broken\s+pipe|failed\s+to\s+reconnect"
     r"|fetch\s+failed|socket\s+hang\s+up|request\s+timed\s+out|could\s+not\s+connect|stream\s+ended\s+unexpectedly"
     r"|api\s+error|overloaded(?:_error)?|rate_limit_error|internal\s+server\s+error"
