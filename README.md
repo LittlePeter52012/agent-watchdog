@@ -2,6 +2,10 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
+<p align="center">
+  <sub><strong>Local-First Agent Toolkit</strong> · <a href="https://github.com/LittlePeter52012/agent-sync/tree/main/templates/hub">Agent Hub (template)</a> · <a href="https://github.com/LittlePeter52012/agent-sync">agent-sync</a> · <strong>agent-watchdog</strong> · <a href="https://github.com/LittlePeter52012/skill-router">skill-router</a></sub>
+</p>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agent-watchdog-hero-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/readme/agent-watchdog-hero-light.svg">
@@ -9,7 +13,7 @@
 </picture>
 
 <p align="center">
-  <strong>Event-driven, lease-based cross-agent supervision and turn-completion wakeup for AI coding agents.</strong>
+  <strong>Let one coding agent supervise another safely — wakes your reviewer on finish, disconnect, or stall, and stays quiet while you're typing.</strong>
 </p>
 
 <p align="center">
@@ -17,7 +21,7 @@
   <a href="LICENSE"><img alt="AGPL-3.0-only License" src="https://img.shields.io/badge/license-AGPL--3.0--only-22c55e?style=flat-square"></a>
   <img alt="Python 3.9+ stdlib only" src="https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-0891b2?style=flat-square">
   <img alt="macOS and Linux" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-64748b?style=flat-square">
-  <img alt="Zero polling" src="https://img.shields.io/badge/design-zero%20polling-0f766e?style=flat-square">
+  <img alt="Hook-first with local probe" src="https://img.shields.io/badge/design-hook--first%20%C2%B7%20local%20probe-0f766e?style=flat-square">
 </p>
 
 <p align="center">
@@ -149,11 +153,9 @@ You can migrate the **Watchdog Supervisor** workflow (read-only verification, tw
 
 ## How it works
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agent-watchdog-arch-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/readme/agent-watchdog-arch-light.svg">
-  <img alt="agent-watchdog event-driven architecture diagram" src="assets/readme/agent-watchdog-arch-light.svg">
-</picture>
+<p align="center">
+  <img alt="How agent-watchdog works: hook-first wakeup with local read-only probe and draft-safe delivery gate" src="assets/readme/agent-watchdog-story-en.png" width="100%">
+</p>
 
 1. **Lease-first ordering:** `agent-watchdog add` atomically persists the lease and starts a lightweight per-lease expiry timer (exits automatically on `stop`, scope closure, or 4h idle).
 2. **Ultra-fast hook path:** When a target ends its turn, `agent-watchdog hook` exits `0` immediately (<40 ms) if no leases are active; otherwise it spawns a detached one-shot worker and returns immediately so the host agent never blocks.
@@ -181,15 +183,21 @@ You can migrate the **Watchdog Supervisor** workflow (read-only verification, tw
 
 ## Local-First Agent Toolkit Series
 
-`agent-watchdog` is part of a small, zero-bloat, local-first toolkit for developers running multiple AI coding agents side by side:
+> **Configure once. Work across agents. Stay in control.**  
+> Create your private **Agent Hub** with `agent-sync init`, share your setup across coding agents with [`agent-sync`](https://github.com/LittlePeter52012/agent-sync), and let **`agent-watchdog`** wake your reviewer when work finishes or needs attention. Optional companion: [`skill-router`](https://github.com/LittlePeter52012/skill-router) helps your agents discover local Skills in `<50ms`.
 
-| Repository | Visibility | Role in the series |
+<p align="center">
+  <img alt="Local-First Agent Toolkit: Private Agent Hub, agent-sync, agent-watchdog, and optional skill-router" src="assets/readme/toolkit-series-en.png" width="100%">
+</p>
+
+| Component | Visibility | Role in the series |
 |---|---|---|
-| [agent-sync](https://github.com/LittlePeter52012/agent-sync) | Public | **Config control plane:** sync Skills, MCP servers, rules, and capability ownership from one private Hub across 8 agents |
-| [skill-router](https://github.com/LittlePeter52012/skill-router) (`skrt`) | Public | **Skill router:** discover, index, and route 300+ local Skills in `<50ms` |
-| `agent-watchdog` (this repo) | Public | **Cross-agent supervisor:** lease-based turn-completion hooks, draft-safe wakeup, and portable read-only review workflow |
+| [Agent Hub](https://github.com/LittlePeter52012/agent-sync/tree/main/templates/hub) (`~/.config/agent-hub`) | **Private** (on your machine) | **Define:** your personal Skills allowlist, shared MCP definitions, and global rules initialized cleanly via `agent-sync init` |
+| [agent-sync](https://github.com/LittlePeter52012/agent-sync) | Open Source | **Sync:** distributes Skills, MCP servers, rules, and capability ownership from your private Hub across 8+ agents |
+| **`agent-watchdog`** (this repo) | Open Source | **Watch:** lease-based turn-completion hooks, local disconnect/stall probes, draft-safe wakeup, and portable read-only review presets |
+| [skill-router](https://github.com/LittlePeter52012/skill-router) (`skrt`) | Open Source · Optional | **Discover:** indexes synced local Skill directories and routes 300+ Skills in `<50ms` |
 
-All three tools work independently and pair cleanly: distribute `skills/agent-watchdog` and `presets/rules/` via `agent-sync`, route to it via `skrt`, and supervise multi-agent runs with `agent-watchdog`.
+> **Your configuration always stays yours.** Public repositories ship only generic tools and clean starter templates. `agent-sync init` creates an empty private Hub on your machine, and credentials remain inside each product's own authentication store. `agent-watchdog` works fully standalone and can also have its Skill and rule presets distributed across agents via `agent-sync`.
 
 ## Development & security
 

@@ -2,6 +2,10 @@
   <a href="README.md">English</a> · <strong>简体中文</strong>
 </p>
 
+<p align="center">
+  <sub><strong>Local-First Agent Toolkit</strong> · <a href="https://github.com/LittlePeter52012/agent-sync/tree/main/templates/hub">Agent Hub 模板</a> · <a href="https://github.com/LittlePeter52012/agent-sync">agent-sync</a> · <strong>agent-watchdog（监军）</strong> · <a href="https://github.com/LittlePeter52012/skill-router">skill-router</a></sub>
+</p>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agent-watchdog-hero-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/readme/agent-watchdog-hero-light.svg">
@@ -9,7 +13,7 @@
 </picture>
 
 <p align="center">
-  <strong>基于范围租约与轮次结束钩子的跨 AI 编程 Agent 监军工具（零轮询、草稿保护、可迁移智能体预设）。</strong>
+  <strong>让一个 AI 编程 Agent 安心监督另一个 Agent：任务结束或断连停滞时及时唤醒验收，检测到草稿时排队等候，空闲后再提醒。</strong>
 </p>
 
 <p align="center">
@@ -17,7 +21,7 @@
   <a href="LICENSE"><img alt="AGPL-3.0-only License" src="https://img.shields.io/badge/license-AGPL--3.0--only-22c55e?style=flat-square"></a>
   <img alt="Python 3.9+ 仅标准库" src="https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-0891b2?style=flat-square">
   <img alt="macOS 与 Linux" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-64748b?style=flat-square">
-  <img alt="零轮询" src="https://img.shields.io/badge/design-zero%20polling-0f766e?style=flat-square">
+  <img alt="钩子优先 · 本地探活兜底" src="https://img.shields.io/badge/design-hook--first%20%C2%B7%20local%20probe-0f766e?style=flat-square">
 </p>
 
 <p align="center">
@@ -49,7 +53,7 @@
 | **按范围租约** | 支持盯单个 `cmux` 标签（`--tab`）、整个工作区（`--workspace`）、外部 Antigravity 会话（`--agy-session <UUID>`）及 Antigravity IDE / VS Code 内外部 Claude Code 会话（`--claude-session <UUID>`） |
 | **钩子优先 + 本地探活兜底** | 轮次结束钩子为主，租约计时进程每 2 分钟（`--probe 120`）纯本地只读探活一次（绝不向目标发按键、不调用模型），自动捕获断连报错（如 Codex `stream disconnected`、Claude `API Error: fetch failed`）、漏钩子空闲与停滞（`--stall 1800`，`Compacting`/`xhigh` 宽限 90 分钟） |
 | **终端与对话双模** | 同时支持 `cmux` 终端监军与原生对话标签监军（校验 `session-idle-facts-v1` 后走 `agent send` 原生投递） |
-| **草稿零打断** | 键入前校验光标、提示符、分隔线/占位语与 `End` 键回读（兼容 Claude Code IDE `[⧉ ...]` 徽章、多行草稿与附件草稿） |
+| **草稿感知与排队** | 键入前校验光标、提示符、分隔线/占位语与 `End` 键回读（兼容 Claude Code IDE `[⧉ ...]` 徽章、多行草稿与附件草稿），检测到草稿或忙碌时先排队，空闲后再补送 |
 | **三段式短锁并发** | 登记表短锁 + 每监军独立投递锁 + 序号扣减队列，合并并发唤醒且绝不误删投递期间新到达的事件 |
 | **多工具钩子预设** | 内置 **Claude Code**、**Codex**、**Antigravity**、**Gemini CLI**、**Cursor**、**OpenCode** 6 端适配器，支持 `--dry-run`、改前自动备份与无痕 `uninstall` |
 | **可迁移监军智能体** | 随仓库提供 Claude Code 插件、通用 `SKILL.md`、Claude 只读子代理、Cursor `.mdc`、Copilot 指令与中英文全局规则预设 |
@@ -149,11 +153,9 @@ agent-watchdog stop
 
 ## 工作原理
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/agent-watchdog-arch-zh-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/readme/agent-watchdog-arch-zh-light.svg">
-  <img alt="agent-watchdog 事件驱动唤醒架构图" src="assets/readme/agent-watchdog-arch-zh-light.svg">
-</picture>
+<p align="center">
+  <img alt="agent-watchdog 工作原理：钩子优先 + 本地只读探活兜底 + 草稿安全门禁" src="assets/readme/agent-watchdog-story-zh.png" width="100%">
+</p>
 
 1. **先落盘租约、再查终态**：消除“刚检查时还在跑、登记前两秒刚结束”的漏唤醒窗口。
 2. **极速钩子路径**：无活跃租约时 `<40ms` 返回退出码 0；有租约时只派生一次性后台 worker，绝不卡住宿主 Agent。
@@ -181,15 +183,21 @@ agent-watchdog stop
 
 ## 本地优先 Agent 工具链系列
 
-`agent-watchdog` 与另外两个开源小工具共同组成一套**本地优先、零臃肿依赖的多 Agent 协作工具链**：
+> **一次配置，多端协作，始终可控。**  
+> 用 `agent-sync init` 创建自己的私有 **Agent Hub**，由开源的 [`agent-sync`](https://github.com/LittlePeter52012/agent-sync) 将配置同步到各个 AI 编程工具，再用开源的 **`agent-watchdog`** 守护长任务，在需要验收或出现异常时唤醒监军。可选伴侣：[`skill-router`](https://github.com/LittlePeter52012/skill-router) 帮 Agent 在 `<50ms` 内发现本地技能。
 
-| 仓库 | 可见性 | 在系列中的定位 |
+<p align="center">
+  <img alt="Local-First Agent Toolkit 系列全景：私有 Agent Hub、agent-sync、agent-watchdog 监军与可选伴侣 skill-router" src="assets/readme/toolkit-series-zh.png" width="100%">
+</p>
+
+| 组件 | 可见性 | 在系列中的定位 |
 |---|---|---|
-| [agent-sync](https://github.com/LittlePeter52012/agent-sync) | 公开 | **配置控制平面**：用一个私有 Hub 跨 8 个 AI 编程工具同步 Skills、MCP 服务与全局规则 |
-| [skill-router](https://github.com/LittlePeter52012/skill-router)（`skrt`） | 公开 | **技能路由引擎**：`<50ms` 检索并路由 300+ 本地 Skills |
-| `agent-watchdog`（本仓库） | 公开 | **跨 Agent 监军工具**：租约 + 钩子自动唤醒、草稿保护与可迁移只读验收工作流 |
+| [Agent Hub](https://github.com/LittlePeter52012/agent-sync/tree/main/templates/hub)（`~/.config/agent-hub`） | **私有**（留在本机） | **定义**：由 `agent-sync init` 初始化的个人 Skill 白名单、共享 MCP 定义与全局规则正本 |
+| [agent-sync](https://github.com/LittlePeter52012/agent-sync) | 开源 | **分发**：从单一私有 Hub 跨 8+ 款 AI 编程工具安全同步 Skills、MCP 服务与全局规则 |
+| **`agent-watchdog`**（本仓库 · 监军） | 开源 | **守护**：范围租约 + 钩子自动唤醒、本地断连/停滞探活、草稿保护与可迁移只读验收工作流 |
+| [skill-router](https://github.com/LittlePeter52012/skill-router)（`skrt`） | 开源 · 可选 | **发现**：`<50ms` 检索并路由已同步的 300+ 本地 Skills |
 
-三个工具各自独立可用，也能无缝配合：用 `agent-sync` 分发 `agent-watchdog` 的 Skill 与规则预设，用 `skrt` 快速路由调用，用 `agent-watchdog` 跨端监督交付。
+> **你的配置始终由你掌握。** 公开仓库只提供通用工具与空白起步模板；`agent-sync init` 在本机创建私有 Hub，凭据留在各产品自有认证环境中。`agent-watchdog` 可完全独立使用，也可借助 `agent-sync` 将其 Skill 与规则预设分发到各端。
 
 ## 开发测试与安全
 
