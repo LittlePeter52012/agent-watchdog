@@ -46,7 +46,8 @@
 
 | 维度 | `agent-watchdog` 的处理方式 |
 |---|---|
-| **按范围租约** | 支持盯单个 `cmux` 标签（`--tab`）、整个工作区（`--workspace`）或外部 Antigravity 会话（`--agy-session <UUID>`） |
+| **按范围租约** | 支持盯单个 `cmux` 标签（`--tab`）、整个工作区（`--workspace`）、外部 Antigravity 会话（`--agy-session <UUID>`）及 Antigravity IDE / VS Code 内外部 Claude Code 会话（`--claude-session <UUID>`） |
+| **钩子优先 + 本地探活兜底** | 轮次结束钩子为主，租约计时进程每 2 分钟（`--probe 120`）纯本地只读探活一次（绝不向目标发按键、不调用模型），自动捕获断连报错（如 Codex `stream disconnected`、Claude `API Error: fetch failed`）、漏钩子空闲与停滞（`--stall 1800`，`Compacting`/`xhigh` 宽限 90 分钟） |
 | **终端与对话双模** | 同时支持 `cmux` 终端监军与原生对话标签监军（校验 `session-idle-facts-v1` 后走 `agent send` 原生投递） |
 | **草稿零打断** | 键入前校验光标、提示符、分隔线/占位语与 `End` 键回读（兼容 Claude Code IDE `[⧉ ...]` 徽章、多行草稿与附件草稿） |
 | **三段式短锁并发** | 登记表短锁 + 每监军独立投递锁 + 序号扣减队列，合并并发唤醒且绝不误删投递期间新到达的事件 |
@@ -101,6 +102,8 @@ agent-watchdog add --tab "feature-worker"
 agent-watchdog add --workspace "release-prep"
 # 或盯守外部 Antigravity 桌面 App / IDE 会话
 agent-watchdog add --agy-session "12345678-1234-1234-1234-123456789abc" --name "release-check"
+# 或盯守外部 Claude Code 会话（如 Antigravity IDE / VS Code 内会话）
+agent-watchdog add --claude-session "11112222-3333-4444-5555-666677778888" --name "ide-fix"
 ```
 
 查看状态或随时停盯：
@@ -115,9 +118,9 @@ agent-watchdog stop
 
 ## 支持的工具与预设矩阵
 
-本公开仓库 `v0.1.2` 的全部 6 端适配器均已通过 **21 项全隔离单元/回归测试**（临时 `HOME`、封闭模拟 `cmux`、Python 3.9 与 3.12+、含空格路径实跑与兄弟钩子防误删）。为避免把私有原版历史实测与独立公开版混淆，下表如实区分来源与公开版当前测试范围：
+本公开仓库 `v0.2.0` 的全部 6 端适配器均已通过 **27 项全隔离单元/回归测试**（临时 `HOME`、封闭模拟 `cmux`、Python 3.9 与 3.12+、含空格路径实跑、兄弟钩子防误删、断连/漏钩子/停滞探活及外部 `--claude-session` / `--agy-session` 状态机）。为避免把私有原版历史实测与独立公开版混淆，下表如实区分来源与公开版当前测试范围：
 
-| 工具 | 适配器 ID | 配置文件 | 钩子事件 | 公开版 `v0.1.2` 验证状态与边界 |
+| 工具 | 适配器 ID | 配置文件 | 钩子事件 | 公开版 `v0.2.0` 验证状态与边界 |
 |---|---|---|---|---|
 | **Claude Code** | `claude` | `~/.claude/settings.json` | `hooks.Stop` | **核心 · 隔离单测已过**（核心逻辑迁移自此前在 `cmux 2.0` 实机验证过的私有原版；抽离后的公开版自身真机 E2E 待补测） |
 | **Codex** | `codex` | `~/.codex/hooks.json` | `hooks.Stop` | **核心 · 隔离单测已过**（核心逻辑迁移自此前在 `cmux 2.0` 与 `acpmux` 池实机验证过的私有原版；既有旧会话需重启一次；公开版自身真机 E2E 待补测） |
@@ -163,7 +166,7 @@ agent-watchdog stop
 | `agent-watchdog install [--tools auto\|core\|all\|a,b] [--dry-run]` | 幂等安装轮次结束钩子（默认 `auto`；支持只读预览与改前自动备份） |
 | `agent-watchdog uninstall [--tools all\|a,b] [--dry-run]` | 仅移除本工具钩子，保留同组/同文件中的其他钩子 |
 | `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | 核对目标范围（默认 `auto`）的钩子状态、`cmux` 快照能力与当前租约数 |
-| `agent-watchdog add --tab <目标> \| --workspace <目标> \| --agy-session <UUID>` | 登记或续期租约（支持 `--ttl`、`--supervisor`、`--name`） |
+| `agent-watchdog add --tab <目标> \| --workspace <目标> \| --agy-session <UUID> \| --claude-session <UUID>` | 登记或续期租约（支持 `--ttl`、`--probe`、`--stall`、`--supervisor`、`--name`） |
 | `agent-watchdog list [--json]` | 执行到期/关闭检查并列出租约、待验队列与上次唤醒 |
 | `agent-watchdog stop [--id <租约> \| --all]` | 注销租约（不按 PID 盲杀，避免误伤复用 PID 的进程） |
 | `agent-watchdog tick` | 仅执行到期与范围关闭检查 |

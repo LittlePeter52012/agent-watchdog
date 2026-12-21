@@ -58,6 +58,7 @@ agent-watchdog adapters
 agent-watchdog add --tab "<tab-name-or-id>"
 agent-watchdog add --workspace "<workspace-name-or-id>"
 agent-watchdog add --agy-session "<36-char-uuid>" [--name "<display-name>"]
+agent-watchdog add --claude-session "<36-char-uuid>" [--name "<display-name>"]  # e.g. Claude Code in Antigravity IDE / VS Code
 
 # Inspect active leases and pending queues
 agent-watchdog list

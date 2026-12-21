@@ -46,7 +46,8 @@ When one AI coding agent supervises or reviews another long-running agent task, 
 
 | Capability | How `agent-watchdog` handles it |
 |---|---|
-| **Scoped leases** | Watch a single `cmux` tab (`--tab`), an entire workspace (`--workspace`), or an external Antigravity session (`--agy-session <uuid>`) |
+| **Scoped leases** | Watch a single `cmux` tab (`--tab`), an entire workspace (`--workspace`), an external Antigravity session (`--agy-session <uuid>`), or an external Claude Code session in Antigravity IDE / VS Code (`--claude-session <uuid>`) |
+| **Hook-first + liveness fallback** | Sub-second turn-completion hooks paired with a local read-only per-lease timer probe (`--probe 120`, `--stall 1800`, 90m grace for `Compacting`/`xhigh`) that catches transport disconnects (`stream disconnected`, `API Error: fetch failed`), missed hooks, and stalls — zero extra daemons, zero target keystrokes |
 | **Terminal & conversation supervisors** | Supports both terminal supervisors and native `cmux` conversation tabs (`session-idle-facts-v1` + `agent send`) |
 | **Draft-safe delivery** | Verifies cursor + prompt + separator/placeholder before sending keystrokes (supports Claude Code IDE `[⧉ ...]` badges, multiline drafts, and attachment drafts) |
 | **3-phase locking** | Short registry lock + per-supervisor delivery lock + sequence-numbered queue subtraction — concurrent wakes merge cleanly and mid-flight events are never dropped |
@@ -101,6 +102,8 @@ agent-watchdog add --tab "feature-worker"
 agent-watchdog add --workspace "release-prep"
 # or watch an external Antigravity App / IDE session
 agent-watchdog add --agy-session "12345678-1234-1234-1234-123456789abc" --name "release-check"
+# or watch an external Claude Code session (e.g. inside Antigravity IDE / VS Code)
+agent-watchdog add --claude-session "11112222-3333-4444-5555-666677778888" --name "ide-fix"
 ```
 
 Check status or stop anytime:
@@ -112,9 +115,9 @@ agent-watchdog stop
 
 ## Supported agent tools & presets
 
-All six adapters in this public `v0.1.2` package are verified by **21 isolated unit/regression tests** (temporary `HOME`, mocked `cmux`, Python 3.9 & 3.12+, including paths with spaces and strict sibling-hook preservation). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
+All six adapters in this public `v0.2.0` package are verified by **27 isolated unit/regression tests** (temporary `HOME`, mocked `cmux`, Python 3.9 & 3.12+, including paths with spaces, sibling-hook preservation, disconnect/missed-hook/stall probing, and external `--claude-session` / `--agy-session` state machines). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
 
-| Tool | Adapter ID | Config target | Hook event | Public `v0.1.2` verification & boundary |
+| Tool | Adapter ID | Config target | Hook event | Public `v0.2.0` verification & boundary |
 |---|---|---|---|---|
 | **Claude Code** | `claude` | `~/.claude/settings.json` | `hooks.Stop` | **Core · Isolated unit tests passed** (logic migrated from a private `cmux 2.0` workflow live-tested on Claude Code; live E2E of the extracted public package pending) |
 | **Codex** | `codex` | `~/.codex/hooks.json` | `hooks.Stop` | **Core · Isolated unit tests passed** (logic migrated from a private `cmux 2.0` workflow live-tested on Codex + `acpmux` pool; restart existing Codex sessions once after `install`; public live E2E pending) |
@@ -163,7 +166,7 @@ You can migrate the **Watchdog Supervisor** workflow (read-only verification, tw
 | `agent-watchdog install [--tools auto\|core\|all\|a,b] [--dry-run]` | Idempotently merge turn-completion hooks (defaults to `auto`; backs up existing files first) |
 | `agent-watchdog uninstall [--tools all\|a,b] [--dry-run]` | Cleanly remove only `agent-watchdog` hooks, preserving unrelated hooks |
 | `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | Verify hook installation for the selected scope (defaults to `auto`), `cmux` snapshot capability, and active leases |
-| `agent-watchdog add --tab <target> \| --workspace <target> \| --agy-session <uuid>` | Register or renew a supervision lease (`--ttl <sec>`, `--supervisor <id>`, `--name <label>`) |
+| `agent-watchdog add --tab <target> \| --workspace <target> \| --agy-session <uuid> \| --claude-session <uuid>` | Register or renew a supervision lease (`--ttl`, `--probe`, `--stall`, `--supervisor`, `--name`) |
 | `agent-watchdog list [--json]` | Run expiry/closure checks and list active leases, pending queues, and last wake |
 | `agent-watchdog stop [--id <lease> \| --all]` | Deregister lease(s) without killing unrelated PIDs |
 | `agent-watchdog tick` | Run expiry and scope-closure checks only |

@@ -696,6 +696,341 @@ class TestRegistryAndRouting(unittest.TestCase):
                 self.assertEqual(row["verification"], "isolated-unit")
 
 
+class TestLivenessProbeAndExternalSessions(unittest.TestCase):
+    def _make_lease(self, now, kind="tab", scope_id="tab_a", name="worker-a", ttl=14400, stall=1800):
+        return {
+            "id": "L_probe_1",
+            "scope": {"kind": kind, "id": scope_id, "name": name},
+            "supervisor": {
+                "terminal": "term_sup", "tab": "tab_sup", "tab_name": "sup",
+                "workspace": "ws_1", "workspace_name": "work",
+            },
+            "created_at": now, "last_activity": now, "ttl": ttl, "probe": 120, "stall": stall,
+            "queue": [], "last_event": {}, "seq": 0, "targets": {},
+        }
+
+    def test_codex_stream_disconnected_overrides_stale_working_and_ignores_historical_error(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            # 1. Historical error ABOVE a new user prompt + active Compacting context -> WORKING (not error!)
+            resumed_screen = {
+                "cursor_visible": True, "cursor_row": 6, "cursor_col": 2,
+                "text": "\n".join([
+                    "■ stream disconnected before completion: Transport error: network error",
+                    "› Please resume from the last checkpoint",
+                    "• Resuming now...",
+                    "• Compacting context (1m 46s • esc to interrupt)",
+                    "",
+                    "",
+                    "› Ask Codex to do anything",
+                ]),
+            }
+            cls1 = mod.classify_terminal_screen(resumed_screen)
+            self.assertEqual(cls1["screen_error"], "")
+            self.assertTrue(cls1["active_spinner"])
+            self.assertTrue(cls1["long_grace"])
+
+            # Spinner tick (1m 46s -> 2m 05s) must produce IDENTICAL digest (no fake progress!)
+            ticked_screen = dict(resumed_screen, text=resumed_screen["text"].replace("1m 46s", "2m 05s"))
+            cls2 = mod.classify_terminal_screen(ticked_screen)
+            self.assertEqual(cls1["digest"], cls2["digest"])
+
+            # 2. Live disconnect: error banner is in latest turn, spinner gone, program_status stuck on working!
+            topo = sample_topo(mod)
+            topo.terms["term_a"]["extra"]["program_status"] = [{"app": "codex", "state": "working"}]
+            topo.terms["term_a"]["extra"]["last_output"] = {"at_ms": int((now - 60) * 1000)}
+            disconnected_screen = {
+                "cursor_visible": True, "cursor_row": 3, "cursor_col": 2,
+                "text": "\n".join([
+                    "• Edited app.js",
+                    "■ stream disconnected before completion: Transport error: error decoding response body",
+                    "",
+                    "› Ask Codex to do anything",
+                ]),
+            }
+            sent = []
+            def fake_cmux(*args, **kw):
+                if args[:4] == ("--json", "terminal", "term_a", "screen"):
+                    return 0, json.dumps(disconnected_screen), ""
+                if args[:4] == ("--json", "terminal", "term_sup", "screen"):
+                    return 0, json.dumps({"cursor_visible": True, "cursor_row": 0, "cursor_col": 2, "text": "❯ \n──────"}), ""
+                if args[:3] == ("--json", "agent", "list"):
+                    return 0, json.dumps([{"status": "idle"}]), ""
+                if "keys" in args:
+                    return 0, "{}", ""
+                if "send" in args and "--text" in args:
+                    sent.append(args[args.index("--text") + 1])
+                    return 0, "", ""
+                return 0, "{}", ""
+
+            lease = self._make_lease(now)
+            lease["targets"]["term_a"] = {
+                "baseline_digest": "old111", "last_digest": "old111",
+                "last_progress": now - 120, "last_status": "working",
+                "armed": True, "epoch": 1, "idle_strikes": 0, "alerted_fp": "",
+            }
+            with mod.registry(write=True) as reg:
+                reg["leases"].append(lease)
+
+            with mock.patch.object(mod, "cmux", side_effect=fake_cmux):
+                alive1 = mod.probe_lease_once("L_probe_1", topo, now)
+                alive2 = mod.probe_lease_once("L_probe_1", topo, now + 120)
+            self.assertTrue(alive1 and alive2)
+            # First probe wakes ONCE with Watchdog Alert; second probe dedupes via persisted fingerprint!
+            self.assertEqual(len(sent), 1)
+            self.assertIn("[Watchdog Alert]", sent[0])
+            self.assertIn("stream disconnected", sent[0])
+
+    def test_missed_hook_two_strikes_and_late_hook_suppression(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            lease = self._make_lease(now)
+            target = {"id": "term_a", "kind": "terminal", "tab_name": "worker-a"}
+            obs_work = {"status": "working", "reason": "working", "reason_key": "working", "digest": "d1", "long_grace": False}
+            obs_idle = {"status": "idle", "reason": "idle prompt without hook", "reason_key": "term_idle", "digest": "d2", "long_grace": False}
+
+            self.assertIsNone(mod.apply_target_observation(lease, target, obs_work, now, baseline_only=True))
+            # 1st idle probe -> strike 1, wait
+            self.assertIsNone(mod.apply_target_observation(lease, target, obs_idle, now + 120))
+            # 2nd consecutive idle probe -> fires missed_hook once!
+            ev = mod.apply_target_observation(lease, target, obs_idle, now + 240)
+            self.assertIsNotNone(ev)
+            self.assertEqual(ev[0], "missed_hook")
+            # 3rd idle probe -> disarmed, no duplicate
+            self.assertIsNone(mod.apply_target_observation(lease, target, obs_idle, now + 360))
+            # Late Stop hook arriving 30s later -> suppressed!
+            self.assertFalse(mod.record_hook_arrival(lease, "term_a", now + 270))
+
+    def test_workspace_historical_idle_baseline_and_rolling_ttl_and_stall_grace(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            lease = self._make_lease(now, kind="workspace", scope_id="ws_1", name="work", ttl=14400, stall=1800)
+            idle_tab = {"id": "term_b", "kind": "terminal", "tab_name": "old-idle"}
+            obs_idle = {"status": "idle", "reason": "idle", "reason_key": "term_idle", "digest": "h0", "long_grace": False}
+            # Historical idle tab at baseline -> armed=False, never fires!
+            self.assertIsNone(mod.apply_target_observation(lease, idle_tab, obs_idle, now, baseline_only=True))
+            self.assertFalse(lease["targets"]["term_b"]["armed"])
+            self.assertIsNone(mod.apply_target_observation(lease, idle_tab, obs_idle, now + 120))
+            self.assertIsNone(mod.apply_target_observation(lease, idle_tab, obs_idle, now + 240))
+
+            # Long-running active tab: substantive progress past 4h rolls last_activity forward!
+            work_tab = {"id": "term_a", "kind": "terminal", "tab_name": "worker-a"}
+            obs_w1 = {"status": "working", "reason": "working", "reason_key": "working", "digest": "step1", "long_grace": False}
+            obs_w2 = {"status": "working", "reason": "working", "reason_key": "working", "digest": "step2", "long_grace": False}
+            self.assertIsNone(mod.apply_target_observation(lease, work_tab, obs_w1, now, baseline_only=True))
+            self.assertIsNone(mod.apply_target_observation(lease, work_tab, obs_w2, now + 15000))
+            self.assertEqual(lease["last_activity"], now + 15000)
+
+            # Long-grace (Compacting/xhigh) does NOT stall at 30m (1800s), only >= 90m (5400s)
+            obs_grace = {"status": "working", "reason": "working", "reason_key": "working", "digest": "step2", "long_grace": True}
+            self.assertIsNone(mod.apply_target_observation(lease, work_tab, obs_grace, now + 15000 + 2000))
+            ev_stall = mod.apply_target_observation(lease, work_tab, obs_grace, now + 15000 + 5500)
+            self.assertIsNotNone(ev_stall)
+            self.assertEqual(ev_stall[0], "stall")
+            # Same stall fingerprint does not re-fire
+            self.assertIsNone(mod.apply_target_observation(lease, work_tab, obs_grace, now + 15000 + 6000))
+
+    def test_claude_ide_badge_disconnect_and_external_claude_session(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            # 1. Claude Code in cmux connected to Antigravity IDE: badge prompt + API Error fetch failed
+            claude_err_screen = {
+                "cursor_visible": True, "cursor_row": 3, "cursor_col": mod.display_width("❯ [⧉ In [id].tsx] "),
+                "text": "\n".join([
+                    "❯ fix the login bug",
+                    "⎿ API Error: fetch failed (status 529 overloaded)",
+                    "",
+                    "❯ [⧉ In [id].tsx] ",
+                    "──────────────────────────",
+                ]),
+            }
+            cls = mod.classify_terminal_screen(claude_err_screen)
+            self.assertTrue(cls["prompt_idle"])
+            self.assertIn("fetch failed", cls["screen_error"])
+
+            # 2. External Claude Code session (--claude-session, e.g. Antigravity IDE)
+            sid = "11112222-3333-4444-5555-666677778888"
+            proj = Path(td) / ".claude/projects/demo-proj"
+            proj.mkdir(parents=True)
+            jpath = proj / ("%s.jsonl" % sid)
+            jpath.write_text(
+                json.dumps({"type": "ai-title", "aiTitle": "IDE Bugfix"}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"stop_reason": "tool_use"}}) + "\n"
+            )
+            self.assertEqual(mod.claude_session_title(sid), "IDE Bugfix")
+            st1 = mod.claude_session_state(sid)
+            self.assertEqual(st1["status"], "working")
+
+            # Append API error record -> detected as error
+            with jpath.open("a") as fh:
+                fh.write(json.dumps({"type": "assistant", "isApiErrorMessage": True, "error": "connection reset"}) + "\n")
+                fh.write(json.dumps({"type": "cost-state"}) + "\n")
+            st2 = mod.claude_session_state(sid)
+            self.assertEqual(st2["status"], "error")
+            self.assertIn("connection reset", st2["reason"])
+
+            # Append clean turn completion -> detected as idle (claude_done)
+            with jpath.open("a") as fh:
+                fh.write(json.dumps({"type": "system", "subtype": "turn_duration"}) + "\n")
+                fh.write(json.dumps({"type": "last-prompt"}) + "\n")
+            st3 = mod.claude_session_state(sid)
+            self.assertEqual(st3["status"], "idle")
+            self.assertEqual(st3["reason_key"], "claude_done")
+
+            # Hook fast-path spawns --claude-session ONLY when registered as claude_session
+            spawned = []
+            lease = self._make_lease(time.time(), kind="claude_session", scope_id=sid, name="IDE Bugfix")
+            with mod.registry(write=True) as reg:
+                reg["leases"].append(lease)
+            with mock.patch.object(mod, "hook_spawn", side_effect=lambda a: spawned.append(a)), \
+                 mock.patch.object(mod, "read_stdin", return_value=json.dumps({
+                     "session_id": sid, "transcript_path": str(jpath), "hook_event_name": "Stop",
+                 }).encode()):
+                mod.hook()
+            self.assertEqual(spawned, [["--claude-session", sid]])
+
+    def test_agy_session_three_states_and_deregister_pending_notice(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            sid = "99998888-7777-6666-5555-444433332222"
+            tpath = Path(td) / ".gemini/antigravity/brain" / sid / ".system_generated/logs/transcript_full.jsonl"
+            tpath.parent.mkdir(parents=True)
+            tpath.write_text(json.dumps({"step_index": 3, "type": "TOOL_CALL", "status": "RUNNING"}) + "\n")
+            self.assertEqual(mod.agy_session_state(sid)["status"], "working")
+
+            with tpath.open("a") as fh:
+                fh.write(json.dumps({"step_index": 4, "type": "ERROR_MESSAGE", "error": "network timeout"}) + "\n")
+            self.assertEqual(mod.agy_session_state(sid)["status"], "error")
+
+            with tpath.open("a") as fh:
+                fh.write(json.dumps({"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE"}) + "\n")
+            self.assertEqual(mod.agy_session_state(sid)["status"], "idle")
+
+            # Deregistering a lease with undelivered queue items surfaces them in notification body
+            now = time.time()
+            lease = self._make_lease(now)
+            lease["queue"].append({"terminal": "term_a", "name": "worker-a", "at": now, "count": 1, "seqs": [1]})
+            reg = {"version": 1, "leases": [lease]}
+            title, body, _ = mod.deregister(reg, lease, "expired", None)
+            self.assertIn("worker-a", body)
+            self.assertEqual(reg["leases"], [])
+
+    def test_codex_audit_eight_edge_cases(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            # #1: topo=None with external agy_session error must NOT crash; keeps alert queued for retry
+            sid = "77776666-5555-4444-3333-222211110000"
+            tpath = Path(td) / ".gemini/antigravity/brain" / sid / ".system_generated/logs/transcript_full.jsonl"
+            tpath.parent.mkdir(parents=True)
+            tpath.write_text(json.dumps({"step_index": 2, "type": "ERROR_MESSAGE", "error": "net drop"}) + "\n")
+            lease1 = self._make_lease(now, kind="agy_session", scope_id=sid, name="ext-agy")
+            with mod.registry(write=True) as reg:
+                reg["leases"].append(lease1)
+            self.assertTrue(mod.probe_lease_once("L_probe_1", None, now))
+            q1 = mod.read_registry()["leases"][0]["queue"]
+            self.assertEqual(len(q1), 1)
+            self.assertEqual(q1[0]["kind"], "error")
+
+            # #2: Armed target vanished + supervisor busy -> alert enqueued, tick defers deregistration via closing_since
+            topo_gone = mod.Topology({
+                "agents": [],
+                "workspaces": [{"id": "ws_1", "name": "work"}],
+                "screens": [{"id": "scr_1", "workspace_id": "ws_1"}],
+                "panes": [{"id": "pane_1", "screen_id": "scr_1"}],
+                "tabs": [{"id": "tab_sup", "pane_id": "pane_1", "name": "sup", "content_id": "term_sup"}],
+                "terminals": [{"id": "term_sup", "tab_id": "tab_sup", "lifecycle": "running", "extra": {"agent": "claude"}}],
+            })
+            lease2 = self._make_lease(now, kind="tab", scope_id="tab_a", name="worker-a")
+            lease2["id"] = "L_vanish"
+            lease2["targets"]["term_a"] = {
+                "baseline_digest": "d1", "last_digest": "d1", "last_progress": now - 60,
+                "last_status": "working", "armed": True, "epoch": 1, "idle_strikes": 0, "alerted_fp": "",
+            }
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [lease2]
+            with mock.patch.object(mod, "cmux", return_value=(0, json.dumps([{"status": "working"}]), "")):
+                alive = mod.probe_lease_once("L_vanish", topo_gone, now)
+            self.assertTrue(alive, "lease with undelivered vanish alert must not be dropped immediately while supervisor busy")
+            cur2 = mod.read_registry()["leases"][0]
+            self.assertEqual(len(cur2["queue"]), 1)
+            self.assertIn("closing_since", cur2)
+
+            # #3: Stale outside-lock observation dropped if hook updated epoch concurrently
+            lease3 = self._make_lease(now, kind="tab", scope_id="tab_a", name="worker-a")
+            lease3["id"] = "L_race"
+            lease3["targets"]["term_a"] = {
+                "baseline_digest": "d1", "last_digest": "d1", "last_progress": now - 60,
+                "last_status": "working", "armed": True, "epoch": 1, "idle_strikes": 0, "alerted_fp": "",
+            }
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [lease3]
+            topo_live = sample_topo(mod)
+            def race_observe(topo_arg, target_arg, now_arg):
+                with mod.registry(write=True) as reg_inner:
+                    mod.record_hook_arrival(reg_inner["leases"][0], "term_a", now_arg)
+                return {"status": "error", "reason": "stale disconnect", "reason_key": "disconnect",
+                        "digest": "d1", "stream_rev": "10", "long_grace": False}
+            with mock.patch.object(mod, "observe_target", side_effect=race_observe):
+                mod.probe_lease_once("L_race", topo_live, now)
+            self.assertEqual(mod.read_registry()["leases"][0]["queue"], [], "stale error sample must be discarded")
+
+            # #4: Next-turn Stop hook within 180s with NEW stream_rev must NOT be suppressed
+            lease4 = self._make_lease(now)
+            t4 = {"id": "term_a", "kind": "terminal", "tab_name": "worker-a"}
+            mod.apply_target_observation(lease4, t4, {"status": "working", "digest": "a", "stream_rev": "100", "long_grace": False}, now, baseline_only=True)
+            mod.apply_target_observation(lease4, t4, {"status": "idle", "reason": "idle", "reason_key": "term_idle", "digest": "a2", "stream_rev": "105", "long_grace": False}, now + 10)
+            ev4 = mod.apply_target_observation(lease4, t4, {"status": "idle", "reason": "idle", "reason_key": "term_idle", "digest": "a2", "stream_rev": "105", "long_grace": False}, now + 20)
+            self.assertEqual(ev4[0], "missed_hook")
+            # Same stream_rev -> suppressed (late hook for same turn)
+            self.assertFalse(mod.record_hook_arrival(lease4, "term_a", now + 40, current_rev="105"))
+            # Different stream_rev -> real next turn, MUST NOT suppress!
+            self.assertTrue(mod.record_hook_arrival(lease4, "term_a", now + 50, current_rev="112"))
+
+            # #5: New workspace tab discovered dynamically: first-seen working renews TTL, first-seen error alerts
+            lease5 = self._make_lease(now - 14000, kind="workspace", scope_id="ws_1", name="work", ttl=14400)
+            mod.apply_target_observation(lease5, {"id": "term_new_work", "kind": "terminal"}, {"status": "working", "digest": "w1", "long_grace": False}, now, baseline_only=False)
+            self.assertEqual(lease5["last_activity"], now)
+            ev5 = mod.apply_target_observation(lease5, {"id": "term_new_err", "kind": "terminal"}, {"status": "error", "reason": "crashed", "reason_key": "disconnect", "digest": "e1", "long_grace": False}, now, baseline_only=False)
+            self.assertIsNotNone(ev5)
+            self.assertEqual(ev5[0], "error")
+
+            # #6: Vanished input box doesn't chop latest turn, AND newer disconnect beats older spinner line
+            scr6 = {
+                "cursor_visible": False, "cursor_row": 0, "cursor_col": 0,
+                "text": "\n".join([
+                    "❯ run deployment",
+                    "• Working (12s • esc to interrupt)",
+                    "■ stream disconnected before completion: Transport error",
+                ]),
+            }
+            cls6 = mod.classify_terminal_screen(scr6)
+            self.assertIn("stream disconnected", cls6["screen_error"])
+            self.assertFalse(cls6["active_spinner"])
+
+            # #7: Appending Claude bookkeeping cost-state does NOT alter digest
+            csid = "aaaa1111-2222-3333-4444-555566667777"
+            cproj = Path(td) / ".claude/projects/p2"
+            cproj.mkdir(parents=True)
+            cfile = cproj / ("%s.jsonl" % csid)
+            cfile.write_text(json.dumps({"type": "system", "subtype": "turn_duration", "uuid": "u-1"}) + "\n")
+            d_before = mod.claude_session_state(csid)["digest"]
+            with cfile.open("a") as fh:
+                fh.write(json.dumps({"type": "cost-state", "cost": 0.12}) + "\n")
+                fh.write(json.dumps({"type": "last-prompt", "prompt": "hi"}) + "\n")
+            d_after = mod.claude_session_state(csid)["digest"]
+            self.assertEqual(d_before, d_after)
+
+            # #8: External Claude non-Stop hook event must NOT spawn worker
+            spawned8 = []
+            l8 = self._make_lease(now, kind="claude_session", scope_id=csid, name="IDE")
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [l8]
+            with mock.patch.object(mod, "hook_spawn", side_effect=lambda a: spawned8.append(a)), \
+                 mock.patch.object(mod, "read_stdin", return_value=json.dumps({
+                     "session_id": csid, "transcript_path": str(cfile), "hook_event_name": "PreToolUse",
+                 }).encode()):
+                mod.hook()
+            self.assertEqual(spawned8, [])
+
+
 class TestPublicPrivacyHygiene(unittest.TestCase):
     def test_no_machine_paths_or_secret_tokens(self):
         forbidden = [

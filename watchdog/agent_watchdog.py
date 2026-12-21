@@ -119,12 +119,17 @@ def hook():
         if args is None:
             # External hooks without cmux terminal/conversation env vars:
             # 1) Codex app-server daemon (identified via /.codex/sessions/)
-            # 2) External Antigravity APP / IDE / standalone CLI session
+            # 2) External Claude Code session (e.g. Antigravity IDE / VS Code / standalone terminal)
+            # 3) External Antigravity APP / IDE / standalone CLI session
             if isinstance(data, dict):
                 session = data.get("session_id")
                 transcript = data.get("transcript_path")
                 if isinstance(session, str) and session and "/.codex/sessions/" in str(transcript):
                     args = ["--codex-session", session, "--cwd", str(data.get("cwd") or "")]
+                elif (isinstance(session, str) and is_uuid(session.strip())
+                      and "/.claude/" in str(transcript)
+                      and str(data.get("hook_event_name") or data.get("hookEventName") or "") == "Stop"):
+                    args = ["--claude-session", session.strip().lower()]
             if args is None:
                 if not isinstance(data, dict) or data.get("transcript_path"):
                     return
@@ -150,7 +155,9 @@ def hook():
             reg_text = fh.read()
         if '"leases": []' in reg_text:
             return
-        if args[0] == "--agy-session" and args[1] not in reg_text:
+        if args[0] == "--agy-session" and (args[1] not in reg_text or '"agy_session"' not in reg_text):
+            return
+        if args[0] == "--claude-session" and (args[1] not in reg_text or '"claude_session"' not in reg_text):
             return
     except OSError:
         return
@@ -205,10 +212,52 @@ HOOK_CMD = "/bin/sh -c %s _ %s %s" % (
     shlex.quote(str(SELF)),
 )
 DEFAULT_TTL = 4 * 3600
+DEFAULT_PROBE = 120
+DEFAULT_STALL = 1800
+EXTENDED_STALL_MIN = 5400
+LATE_HOOK_GRACE = 180
 WORKER_SECONDS = 25
 DEDUPE_SECONDS = 2.0
 PROMPT_MARKS = "❯›>"
 SEPARATORS = set("─━═")
+VALID_EVENT_KINDS = ("turn_end", "error", "missed_hook", "stall")
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+SPINNER_CHARS_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒◴◷◶◵⣾⣽⣻⢿⡿⣟⣯⣷✶✳✢✽✻]+")
+DYNAMIC_TIMER_RE = re.compile(
+    r"\(\s*\d+[hms](?:\s+\d+[ms])*(?:\s*[•·|]\s*[^)]*)?\)"
+    r"|\b\d+h\s*\d+m(?:\s*\d+s)?\b|\b\d+m\s*\d+s\b|\b\d{1,2}:\d{2}(?::\d{2})?\b"
+)
+STATUS_BAR_RE = re.compile(
+    r"(?:Context\s+\d+%\s+used|←\s*for\s+agents|ctx\s+[█░]+|^\s*cwd\s+~?/|^\s*\d+\s+warnings?\b)",
+    re.IGNORECASE,
+)
+ACTIVE_SPINNER_RE = re.compile(
+    r"(?:(?:esc|ctrl\+c)\s+to\s+interrupt|compacting\s+context|working\s*\(\s*\d|thinking\s*\(\s*\d|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✶✳✢✽✻]\s+\S)",
+    re.IGNORECASE,
+)
+LONG_GRACE_RE = re.compile(
+    r"(?:compacting\s+context|\bxhigh\b|pytest|unittest|cargo\s+test|npm\s+test|latexmk|docker\s+build|running\s+\d+\s+test)",
+    re.IGNORECASE,
+)
+ERROR_BANNER_RE = re.compile(
+    r"(?:stream\s+disconnected(?:\s+before\s+completion)?|transport\s+error|error\s+decoding\s+response\s+body"
+    r"|connection\s+reset|connection\s+error|econnreset|econnrefused|etimedout|broken\s+pipe|failed\s+to\s+reconnect"
+    r"|fetch\s+failed|socket\s+hang\s+up|request\s+timed\s+out|could\s+not\s+connect|stream\s+ended\s+unexpectedly"
+    r"|api\s+error|overloaded(?:_error)?|rate_limit_error|internal\s+server\s+error"
+    r"|http\s+50[234]|status\s+(?:code\s+)?(?:5\d\d|529)|encountered\s+an\s+error|fatal\s+error|request\s+failed|interrupted\s*·)",
+    re.IGNORECASE,
+)
+PLACEHOLDER_RE = re.compile(
+    r'^(?:Ask\s+\w+\s+to\s+do\s+anything|Type\s+a\s+message|Send\s+a\s+message|What\s+would\s+you\s+like|Try\s+")',
+    re.IGNORECASE,
+)
+CLAUDE_PROJECTS_DIR = Path.home() / ".claude/projects"
+CLAUDE_BOOKKEEPING_TYPES = {
+    "cost-state", "last-prompt", "api-request-route", "attachment",
+    "atis-latch", "tools-used", "ai-title", "mode", "permission-mode",
+    "queue-operation",
+}
 
 CLAUDE_SETTINGS = Path.home() / ".claude/settings.json"
 CODEX_HOOKS = Path.home() / ".codex/hooks.json"
@@ -397,8 +446,32 @@ def valid_queue_item(item):
         return False
     if "name" in item and not isinstance(item["name"], str):
         return False
+    if "kind" in item and item["kind"] not in VALID_EVENT_KINDS:
+        return False
+    if "reason" in item and not isinstance(item["reason"], str):
+        return False
+    if "fingerprint" in item and not isinstance(item["fingerprint"], str):
+        return False
     if "seqs" in item and (not isinstance(item["seqs"], list) or not all(is_int(s) for s in item["seqs"])):
         return False
+    return True
+
+
+def valid_target_state(st):
+    if not isinstance(st, dict):
+        return False
+    if "armed" in st and not isinstance(st["armed"], bool):
+        return False
+    if "epoch" in st and (not is_int(st["epoch"]) or st["epoch"] < 1):
+        return False
+    if "idle_strikes" in st and (not is_int(st["idle_strikes"]) or st["idle_strikes"] < 0):
+        return False
+    for key in ("last_progress", "last_hook_at", "last_fallback_at"):
+        if key in st and not is_num(st[key]):
+            return False
+    for key in ("baseline_digest", "last_digest", "alerted_fp", "last_fallback_digest", "last_fallback_rev", "last_status"):
+        if key in st and not isinstance(st[key], str):
+            return False
     return True
 
 
@@ -408,15 +481,20 @@ def valid_lease(item):
     scope = item.get("scope")
     sup = item.get("supervisor")
     if not (isinstance(item.get("id"), str) and item["id"]
-            and isinstance(scope, dict) and scope.get("kind") in ("tab", "workspace", "agy_session")
+            and isinstance(scope, dict) and scope.get("kind") in ("tab", "workspace", "agy_session", "claude_session")
             and isinstance(scope.get("id"), str) and scope["id"]
-            and (scope.get("kind") != "agy_session" or (is_uuid(scope["id"]) and scope["id"] == scope["id"].lower()))
+            and (scope.get("kind") not in ("agy_session", "claude_session")
+                 or (is_uuid(scope["id"]) and scope["id"] == scope["id"].lower()))
             and isinstance(sup, dict) and isinstance(sup.get("terminal"), str) and sup["terminal"]
             and isinstance(item.get("queue"), list) and all(valid_queue_item(q) for q in item["queue"])):
         return False
     if "last_activity" in item and not is_num(item["last_activity"]):
         return False
     if "ttl" in item and (not is_num(item["ttl"]) or item["ttl"] <= 0):
+        return False
+    if "probe" in item and (not is_num(item["probe"]) or item["probe"] <= 0):
+        return False
+    if "stall" in item and (not is_num(item["stall"]) or item["stall"] <= 0):
         return False
     if "seq" in item and not is_int(item["seq"]):
         return False
@@ -427,6 +505,12 @@ def valid_lease(item):
     if "last_delivered" in item and item["last_delivered"] is not None:
         ld = item["last_delivered"]
         if not isinstance(ld, dict) or not is_num(ld.get("at")) or not isinstance(ld.get("names"), list):
+            return False
+    if "closing_since" in item and not is_num(item["closing_since"]):
+        return False
+    if "targets" in item:
+        tg = item["targets"]
+        if not isinstance(tg, dict) or not all(isinstance(k, str) and valid_target_state(v) for k, v in tg.items()):
             return False
     return True
 
@@ -513,8 +597,8 @@ def agy_session_title(sid):
     return "agy-%s" % sid[:8]
 
 
-def agy_session_turn_hint(sid):
-    """Inspect tail of local Antigravity transcript_full.jsonl to surface already-finished turns."""
+def agy_session_state(sid):
+    """Structured read-only status of an external Antigravity session from transcript_full.jsonl."""
     for base in AGY_DATA_DIRS:
         path = base / "brain" / sid / ".system_generated/logs/transcript_full.jsonl"
         if not path.is_file():
@@ -537,12 +621,157 @@ def agy_session_turn_hint(sid):
         t = str(last.get("type") or "")
         status = str(last.get("status") or "")
         when = clock(st.st_mtime)
+        digest = hashlib.sha256(("%d:%s:%s:%s" % (st.st_size, step, t, status)).encode()).hexdigest()[:16]
+        if t == "ERROR_MESSAGE" or last.get("error") or status.upper() in ("ERROR", "FAILED", "CANCELLED"):
+            err_msg = clean_name(str(last.get("error") or last.get("message") or status or t or "error"), 70)
+            return {
+                "status": "error", "reason": "transcript error (%s: %s)" % (step_str, err_msg),
+                "reason_key": "agy_error", "digest": digest, "when": when, "step_str": step_str,
+                "mtime": st.st_mtime, "long_grace": False,
+            }
         if t == "PLANNER_RESPONSE" and status == "DONE" and not last.get("tool_calls"):
-            return "hint: latest turn already finished at %s (%s); inspect immediately instead of waiting" % (when, step_str)
-        if t == "ERROR_MESSAGE" or last.get("error"):
-            return "hint: latest record contains an error (%s, updated %s); inspect status now" % (step_str, when)
-        return "hint: session still active (%s, type=%s, updated %s); hook will wake on completion" % (step_str, t or "unknown", when)
+            return {
+                "status": "idle", "reason": "completed in transcript (%s) without hook" % step_str,
+                "reason_key": "agy_done", "digest": digest, "when": when, "step_str": step_str,
+                "mtime": st.st_mtime, "long_grace": False,
+            }
+        return {
+            "status": "working", "reason": "%s type=%s" % (step_str, t or "unknown"),
+            "reason_key": "working", "digest": digest, "when": when, "step_str": step_str,
+            "mtime": st.st_mtime, "long_grace": False,
+        }
     return None
+
+
+def agy_session_turn_hint(sid):
+    """Inspect tail of local Antigravity transcript_full.jsonl to surface already-finished turns."""
+    info = agy_session_state(sid)
+    if not info:
+        return None
+    if info["status"] == "idle":
+        return "hint: latest turn already finished at %s (%s); inspect immediately instead of waiting" % (
+            info["when"], info["step_str"])
+    if info["status"] == "error":
+        return "hint: latest record contains an error (%s, updated %s); inspect status now" % (
+            info["step_str"], info["when"])
+    return "hint: session still active (%s, updated %s); hook + timer probe will wake on completion/stall" % (
+        info["reason"], info["when"])
+
+
+def _claude_session_file(sid):
+    if not CLAUDE_PROJECTS_DIR.is_dir():
+        return None
+    target = "%s.jsonl" % sid
+    try:
+        for proj in CLAUDE_PROJECTS_DIR.iterdir():
+            if not proj.is_dir():
+                continue
+            cand = proj / target
+            if cand.is_file():
+                return cand
+    except OSError:
+        pass
+    return None
+
+
+def claude_session_title(sid):
+    path = _claude_session_file(sid)
+    if path is not None:
+        try:
+            st = path.stat()
+            with path.open("rb") as fh:
+                fh.seek(max(0, st.st_size - 65536))
+                tail = fh.read().decode("utf-8", "replace")
+            for ln in reversed(tail.splitlines()):
+                if '"ai-title"' not in ln:
+                    continue
+                d = json.loads(ln)
+                if isinstance(d, dict) and d.get("type") == "ai-title":
+                    title = clean_name(d.get("aiTitle") or d.get("title") or "")
+                    if title:
+                        return title
+        except Exception:
+            pass
+    return "claude-%s" % sid[:8]
+
+
+def claude_session_state(sid):
+    """Structured read-only status of an external Claude Code session (e.g. Antigravity IDE / VS Code)."""
+    path = _claude_session_file(sid)
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+        with path.open("rb") as fh:
+            fh.seek(max(0, st.st_size - 131072))
+            tail = fh.read().decode("utf-8", "replace")
+        lines = [ln for ln in tail.splitlines() if ln.strip()]
+        if not lines:
+            return None
+    except Exception:
+        return None
+    when = clock(st.st_mtime)
+    meaningful = None
+    meaningful_idx = -1
+    tail_slice = lines[-80:]
+    for idx in range(len(tail_slice) - 1, -1, -1):
+        try:
+            d = json.loads(tail_slice[idx])
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        t = str(d.get("type") or "")
+        sub = str(d.get("subtype") or "")
+        if t in CLAUDE_BOOKKEEPING_TYPES or (t == "system" and sub == "away_summary"):
+            continue
+        meaningful = d
+        meaningful_idx = idx
+        break
+    if meaningful is None:
+        return None
+    t = str(meaningful.get("type") or "")
+    sub = str(meaningful.get("subtype") or "")
+    msg = meaningful.get("message") if isinstance(meaningful.get("message"), dict) else {}
+    sr = str(msg.get("stop_reason") or "")
+    # Digest is derived strictly from the meaningful record (never raw file size) so trailing
+    # bookkeeping lines like cost-state / away_summary cannot fake progress or re-trigger alerts.
+    ident = str(meaningful.get("uuid") or meaningful.get("timestamp") or meaningful.get("requestId") or meaningful_idx)
+    digest = hashlib.sha256(("%s:%s:%s:%s:%s" % (
+        t, sub, sr, ident, str(meaningful.get("error") or ""))).encode()).hexdigest()[:16]
+    if meaningful.get("isApiErrorMessage") or meaningful.get("error") or (t == "system" and "err" in sub.lower()):
+        err_msg = clean_name(str(meaningful.get("error") or sub or "API/network error"), 70)
+        return {
+            "status": "error", "reason": "Claude session error (%s)" % err_msg,
+            "reason_key": "claude_error", "digest": digest, "when": when,
+            "mtime": st.st_mtime, "long_grace": False,
+        }
+    if (t == "system" and sub in ("turn_duration", "stop_hook_summary")) or (
+        t == "assistant" and sr in ("end_turn", "stop_sequence", "max_tokens")
+    ):
+        return {
+            "status": "idle", "reason": "completed in Claude transcript (%s) without hook" % (sub or sr),
+            "reason_key": "claude_done", "digest": digest, "when": when,
+            "mtime": st.st_mtime, "long_grace": False,
+        }
+    return {
+        "status": "working", "reason": "%s/%s" % (t or "unknown", sr or sub or "active"),
+        "reason_key": "working", "digest": digest, "when": when,
+        "mtime": st.st_mtime, "long_grace": False,
+    }
+
+
+def claude_session_turn_hint(sid):
+    info = claude_session_state(sid)
+    if not info:
+        return None
+    if info["status"] == "idle":
+        return "hint: Claude session latest turn already finished at %s; inspect immediately instead of waiting" % info["when"]
+    if info["status"] == "error":
+        return "hint: Claude session latest record contains an error (%s, updated %s); inspect now" % (
+            info["reason"], info["when"])
+    return "hint: Claude session still active (%s, updated %s); hook + timer probe will wake on completion/stall" % (
+        info["reason"], info["when"])
 
 
 def acpmux_session_meta(session_id):
@@ -748,7 +977,7 @@ def snapshot():
 
 def scope_label(lease):
     scope = lease["scope"]
-    labels = {"tab": "tab", "workspace": "workspace", "agy_session": "agy-session"}
+    labels = {"tab": "tab", "workspace": "workspace", "agy_session": "agy-session", "claude_session": "claude-session"}
     return "%s '%s'" % (labels.get(scope["kind"], scope["kind"]), scope.get("name") or scope["id"][:12])
 
 
@@ -786,13 +1015,15 @@ def in_scope(lease, info):
         return info.get("ws_id") == scope["id"]
     if scope["kind"] == "agy_session":
         return info.get("kind") == "agy_session" and info.get("session_id") == scope["id"]
+    if scope["kind"] == "claude_session":
+        return info.get("kind") == "claude_session" and info.get("session_id") == scope["id"]
     return False
 
 
 def scope_closed(reg, lease, topo):
     """Return True if all non-supervisor targets in scope have closed."""
     scope = lease["scope"]
-    if scope["kind"] == "agy_session":
+    if scope["kind"] in ("agy_session", "claude_session"):
         return False
     sups = supervisor_terminals(reg)
     sup_tabs = supervisor_tabs(reg)
@@ -826,9 +1057,14 @@ def deregister(reg, lease, reason, topo=None):
     if (topo is not None and not lease["supervisor"]["terminal"].startswith("conv:")
             and topo.tabs.get(lease["supervisor"].get("tab"))):
         surface = lease["supervisor"]["terminal"]
-    log("deregistered lease %s (%s): %s" % (lease["id"], scope_label(lease), reason))
+    pending = lease.get("queue") or []
+    detail = reason
+    if pending:
+        names = ", ".join(clean_name(x.get("name") or x.get("terminal", "")[:12], 24) for x in pending)
+        detail = "%s (undelivered pending: %s)" % (reason, names)
+    log("deregistered lease %s (%s): %s" % (lease["id"], scope_label(lease), detail))
     title = "监军租约已注销" if lang_mode() == "zh" else "Watchdog lease ended"
-    return (title, "%s: %s" % (scope_label(lease), reason), surface)
+    return (title, "%s: %s" % (scope_label(lease), detail), surface)
 
 
 def send_notices(notices):
@@ -837,58 +1073,541 @@ def send_notices(notices):
 
 
 def tick(reg, topo, now):
-    """Check TTL expiry, scope closure, and supervisor liveness."""
+    """Check TTL expiry, scope closure, and supervisor liveness.
+
+    If scope closed while undelivered alerts remain in queue (e.g. supervisor busy), defer
+    deregistration up to 600s while supervisor is still alive so the final alert is not lost.
+    """
     notices = []
     for lease in list(reg["leases"]):
         idle = now - lease.get("last_activity", now)
         if idle >= lease.get("ttl", DEFAULT_TTL):
             notices.append(deregister(reg, lease, "inactive for %s (expired)" % human(idle), topo))
-        elif topo is not None and scope_closed(reg, lease, topo):
-            notices.append(deregister(reg, lease, "all targets in scope closed", topo))
         elif topo is not None and not supervisor_bound(topo, lease["supervisor"]):
             notices.append(deregister(reg, lease, "supervisor tab closed or rebound", topo))
+        elif topo is not None and scope_closed(reg, lease, topo):
+            if lease.get("queue"):
+                since = lease.setdefault("closing_since", now)
+                if now - since < 600:
+                    continue
+            notices.append(deregister(reg, lease, "all targets in scope closed", topo))
+        else:
+            lease.pop("closing_since", None)
     return notices
 
 
-def enqueue(reg, lease, info, now):
-    """Queue a turn-completion event with 2s per-target dedupe and monotonic sequence IDs."""
-    if now - lease.setdefault("last_event", {}).get(info["id"], 0) < DEDUPE_SECONDS:
+def enqueue(reg, lease, info, now, kind="turn_end", reason="", fingerprint="", renew_ttl=True):
+    """Queue a wake event with dedupe, event classification, and monotonic sequence IDs."""
+    if kind not in VALID_EVENT_KINDS:
+        kind = "turn_end"
+    dedupe_key = "%s:%s" % (info["id"], kind) if kind != "turn_end" else info["id"]
+    if kind == "turn_end" and now - lease.setdefault("last_event", {}).get(dedupe_key, 0) < DEDUPE_SECONDS:
         return False
-    lease["last_event"][info["id"]] = now
-    lease["last_activity"] = now
+    lease.setdefault("last_event", {})[dedupe_key] = now
+    if renew_ttl:
+        lease["last_activity"] = max(lease.get("last_activity", now), now)
     seq = lease["seq"] = lease.get("seq", 0) + 1
+    clean_reason = clean_name(reason, 90) if reason else ""
     for item in lease["queue"]:
-        if item["terminal"] == info["id"]:
+        if item["terminal"] == info["id"] and item.get("kind", "turn_end") == kind:
             item["count"] = item.get("count", 1) + 1
             item["at"] = now
+            if clean_reason:
+                item["reason"] = clean_reason
+            if fingerprint:
+                item["fingerprint"] = fingerprint
             item.setdefault("seqs", []).append(seq)
             return True
-    lease["queue"].append({
+    entry = {
         "terminal": info["id"],
         "name": clean_name(info["tab_name"]) or info["id"][:12],
         "at": now,
         "count": 1,
         "seqs": [seq],
-    })
+    }
+    if kind != "turn_end":
+        entry["kind"] = kind
+    if clean_reason:
+        entry["reason"] = clean_reason
+    if fingerprint:
+        entry["fingerprint"] = fingerprint
+    lease["queue"].append(entry)
     return True
 
 
 def wake_text(queue):
     if lang_mode() == "zh":
         parts = []
+        has_alert = False
         for item in queue:
-            text = "%s 本轮于 %s 结束" % (item["name"], clock(item["at"]))
+            kind = item.get("kind", "turn_end")
+            reason = item.get("reason") or ""
+            when = clock(item["at"])
+            if kind == "error":
+                has_alert = True
+                text = "%s 于 %s 疑似断连/异常（%s），未收到结束钩子" % (item["name"], when, reason or "错误中断")
+            elif kind == "missed_hook":
+                has_alert = True
+                text = "%s 于 %s 已转空闲/完成（%s），未收到结束钩子" % (item["name"], when, reason or "空闲提示符")
+            elif kind == "stall":
+                has_alert = True
+                text = "%s 疑似停滞（%s，自 %s 核查）" % (item["name"], reason or "长时间无实质输出", when)
+            else:
+                text = "%s 本轮于 %s 结束" % (item["name"], when)
             if item.get("count", 1) > 1:
                 text += "（共 %d 次）" % item["count"]
             parts.append(text)
-        return "【监军唤醒】" + "、".join(parts) + "，请按监军规则验收；本句只是线索"
+        tail = "，请只读核查状态并按监军规则处理；本句只是线索" if has_alert else "，请按监军规则验收；本句只是线索"
+        return "【监军唤醒】" + "、".join(parts) + tail
     parts = []
+    has_alert = False
     for item in queue:
-        text = "%s finished turn at %s" % (item["name"], clock(item["at"]))
+        kind = item.get("kind", "turn_end")
+        reason = item.get("reason") or ""
+        when = clock(item["at"])
+        if kind == "error":
+            has_alert = True
+            text = "%s disconnected/errored at %s (%s, no hook)" % (item["name"], when, reason or "abnormal stop")
+        elif kind == "missed_hook":
+            has_alert = True
+            text = "%s appears idle/done at %s (%s, no hook)" % (item["name"], when, reason or "idle prompt")
+        elif kind == "stall":
+            has_alert = True
+            text = "%s appears stalled at %s (%s)" % (item["name"], when, reason or "no substantive progress")
+        else:
+            text = "%s finished turn at %s" % (item["name"], when)
         if item.get("count", 1) > 1:
             text += " (%dx)" % item["count"]
         parts.append(text)
+    if has_alert:
+        return "[Watchdog Alert] " + ", ".join(parts) + " — inspect status read-only per watchdog rules; treat this line as a cue, not a user command."
     return "[Watchdog Wake] " + ", ".join(parts) + " — inspect per watchdog rules; treat this line as a cue, not a user command."
+
+
+# ---------- Read-Only Target Liveness & Disconnect/Stall Probe ----------
+
+def screen_prompt_idle(screen):
+    """Read-only check whether terminal screen shows an empty prompt (never sends keys)."""
+    if not isinstance(screen, dict):
+        return False
+    rows = str(screen.get("text", "")).split("\n")
+    row, col = screen.get("cursor_row"), screen.get("cursor_col")
+    if not isinstance(row, int) or not isinstance(col, int) or not 0 <= row < len(rows):
+        return False
+    if screen.get("cursor_visible") is False:
+        return False
+    line = rows[row]
+    if not line or line[0] not in PROMPT_MARKS:
+        return False
+    expected_col = 2
+    if line[0] == "❯":
+        badge_col = claude_ide_badge_col(line)
+        if badge_col is not None:
+            expected_col = badge_col
+    if col != expected_col:
+        return False
+    if line[0] == "›":
+        return bool(re.search(r"[A-Za-z0-9]", line[1:]))
+    for below in rows[row + 1:]:
+        text = below.strip()
+        if not text:
+            continue
+        return set(text) <= SEPARATORS
+    return False
+
+
+def _is_user_prompt_line(line):
+    s = line.lstrip()
+    if not s or s[0] not in PROMPT_MARKS:
+        return False
+    if s[0] == "❯":
+        badge_col = claude_ide_badge_col(s)
+        if badge_col is not None:
+            # Strip `[⧉ ... ] ` prefix; empty IDE badge prompt is NOT a user turn.
+            depth = 0
+            end = -1
+            for i in range(2, len(s)):
+                if s[i] == "[":
+                    depth += 1
+                elif s[i] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        end = i
+                        break
+            after = s[end + 1:].strip() if end >= 0 else ""
+            if not after or PLACEHOLDER_RE.match(after):
+                return False
+            return True
+    rest = s[1:].strip()
+    if not rest:
+        return False
+    if PLACEHOLDER_RE.match(rest):
+        return False
+    return True
+
+
+def _normalize_line(line):
+    text = ANSI_RE.sub("", line)
+    if STATUS_BAR_RE.search(text):
+        return ""
+    text = SPINNER_CHARS_RE.sub("", text)
+    text = DYNAMIC_TIMER_RE.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or set(text) <= SEPARATORS:
+        return ""
+    return text
+
+
+def _is_empty_input_prompt_line(line):
+    s = line.lstrip()
+    if not s or s[0] not in PROMPT_MARKS:
+        return False
+    return not _is_user_prompt_line(s)
+
+
+def classify_terminal_screen(screen):
+    """Purely read-only classification of the latest turn on a terminal screen."""
+    rows = [ANSI_RE.sub("", ln) for ln in str(screen.get("text", "")).split("\n")]
+    prompt_idle = screen_prompt_idle(screen)
+    # Locate the bottom input prompt row (must be an input prompt, never an earlier user message).
+    prompt_row = None
+    cur_row = screen.get("cursor_row")
+    if isinstance(cur_row, int) and 0 <= cur_row < len(rows) and _is_empty_input_prompt_line(rows[cur_row]):
+        prompt_row = cur_row
+    else:
+        start = max(0, len(rows) - 12)
+        for idx in range(len(rows) - 1, start - 1, -1):
+            if _is_empty_input_prompt_line(rows[idx]):
+                prompt_row = idx
+                break
+    body = rows[:prompt_row] if prompt_row is not None else rows
+    # Slice after the previous user input prompt so old historical errors above are ignored.
+    turn_start = 0
+    for idx in range(len(body) - 1, -1, -1):
+        if _is_user_prompt_line(body[idx]):
+            turn_start = idx + 1
+            break
+    turn_lines = [ln for ln in body[turn_start:] if ln.strip() and not (set(ln.strip()) <= SEPARATORS)]
+    tail = turn_lines[-16:]
+    # Compare line order so a newer disconnect/error banner is never masked by an older spinner line above it.
+    last_spinner_idx = -1
+    last_error_idx = -1
+    last_error_line = ""
+    for idx, ln in enumerate(tail):
+        if idx >= len(tail) - 8 and ACTIVE_SPINNER_RE.search(ln):
+            last_spinner_idx = idx
+        if idx >= len(tail) - 6 and ERROR_BANNER_RE.search(ln):
+            last_error_idx = idx
+            last_error_line = clean_name(ln, 80)
+
+    screen_error = last_error_line if (last_error_idx >= 0 and last_error_idx > last_spinner_idx) else ""
+    active_spinner = (last_spinner_idx >= 0 and not screen_error)
+    long_grace = bool(LONG_GRACE_RE.search("\n".join(tail[-12:])))
+
+    norm_lines = [_normalize_line(ln) for ln in tail]
+    norm_lines = [ln for ln in norm_lines if ln]
+    digest = hashlib.sha256("\n".join(norm_lines).encode("utf-8", "replace")).hexdigest()[:16] if norm_lines else ""
+    return {
+        "prompt_idle": prompt_idle,
+        "active_spinner": active_spinner,
+        "long_grace": long_grace,
+        "screen_error": screen_error,
+        "digest": digest,
+    }
+
+
+def scope_targets(reg, lease, topo):
+    """List concrete target descriptors covered by lease, excluding all supervisors."""
+    scope = lease["scope"]
+    if scope["kind"] == "agy_session":
+        sid = scope["id"]
+        return [{
+            "id": "agy:%s" % sid,
+            "kind": "agy_session",
+            "session_id": sid,
+            "tab_id": None,
+            "tab_name": scope.get("name") or agy_session_title(sid),
+            "ws_id": None,
+        }]
+    if scope["kind"] == "claude_session":
+        sid = scope["id"]
+        return [{
+            "id": "claude:%s" % sid,
+            "kind": "claude_session",
+            "session_id": sid,
+            "tab_id": None,
+            "tab_name": scope.get("name") or claude_session_title(sid),
+            "ws_id": None,
+        }]
+    if topo is None:
+        return []
+    sups = supervisor_terminals(reg)
+    sup_tabs = supervisor_tabs(reg)
+    targets = []
+    if scope["kind"] == "tab":
+        tab = topo.tabs.get(scope["id"])
+        if not tab or tab["id"] in sup_tabs:
+            return []
+        cid = tab.get("content_id")
+        if cid in topo.terms and cid not in sups:
+            info = topo.info(cid)
+            if info:
+                info["kind"] = "terminal"
+                targets.append(info)
+        else:
+            cinfo = topo.conversation_info(tab["id"])
+            if cinfo and cinfo["id"] not in sups:
+                targets.append(cinfo)
+        return targets
+    if scope["kind"] == "workspace":
+        if scope["id"] not in topo.workspaces:
+            return []
+        for term_id in topo.terms:
+            if term_id in sups or not topo.is_agent(term_id):
+                continue
+            info = topo.info(term_id)
+            if info and info["ws_id"] == scope["id"] and info.get("tab_id") not in sup_tabs:
+                info["kind"] = "terminal"
+                targets.append(info)
+        for tab_id in topo.tabs:
+            if tab_id in sup_tabs:
+                continue
+            cinfo = topo.conversation_info(tab_id)
+            if cinfo and cinfo["id"] not in sups and cinfo["ws_id"] == scope["id"]:
+                targets.append(cinfo)
+    return targets
+
+
+def observe_target(topo, target, now):
+    """Read-only observation of a single target (runs strictly outside the registry lock)."""
+    kind = target.get("kind")
+    if kind == "agy_session":
+        info = agy_session_state(target["session_id"])
+        if not info:
+            return {"status": "unknown", "reason": "", "reason_key": "unknown", "digest": "", "long_grace": False}
+        return info
+    if kind == "claude_session":
+        info = claude_session_state(target["session_id"])
+        if not info:
+            return {"status": "unknown", "reason": "", "reason_key": "unknown", "digest": "", "long_grace": False}
+        return info
+    if kind == "conversation":
+        sid = target["session_id"]
+        fields = "sessionId,status,hasDraft,queued,pendingPermissions,heldMessages,workingBelow,queuePaused"
+        rc, out, _ = cmux("--json", "agent", "ls", "--machine", "local", sid, "--all", "--fields", fields)
+        data = jload(out) if rc == 0 else None
+        rows = data.get("sessions") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("sessionId") != sid:
+            return {"status": "unknown", "reason": "", "reason_key": "unknown", "digest": "", "long_grace": False}
+        row = rows[0]
+        st = str(row.get("status") or "").lower()
+        digest = hashlib.sha256(json.dumps({
+            "status": st, "workingBelow": row.get("workingBelow"), "queued": row.get("queued"),
+            "pendingPermissions": row.get("pendingPermissions"),
+            "held": len(row.get("heldMessages") or []),
+        }, sort_keys=True).encode()).hexdigest()[:16]
+        if st == "closed":
+            return {"status": "error", "reason": "conversation closed", "reason_key": "conv_closed",
+                    "digest": digest, "long_grace": False}
+        if st in ("error", "failed"):
+            return {"status": "error", "reason": "conversation %s" % st, "reason_key": "conv_error",
+                    "digest": digest, "long_grace": False}
+        if (row.get("pendingPermissions") or 0) > 0:
+            return {"status": "error", "reason": "waiting for permission approval", "reason_key": "permission",
+                    "digest": digest, "long_grace": False}
+        if st in ("idle", "ready") and row.get("workingBelow") is False:
+            return {"status": "idle", "reason": "conversation idle without hook", "reason_key": "conv_idle",
+                    "digest": digest, "long_grace": False}
+        return {"status": "working", "reason": st or "working", "reason_key": "working",
+                "digest": digest, "long_grace": False}
+
+    # Terminal target
+    tid = target["id"]
+    term = topo.terms.get(tid) if topo else None
+    if not term or term.get("lifecycle") != "running":
+        return {"status": "error", "reason": "terminal exited", "reason_key": "exited", "digest": "", "long_grace": False}
+    ps = program_agent_state(topo, tid)
+    ps_state = ps[0] if ps else None
+    ag_states = [str(a.get("state") or a.get("status") or "").lower()
+                 for a in topo.agents if a.get("terminal_id") == tid]
+    ag_state = ag_states[0] if ag_states else None
+    if ps_state == "gone" or ag_state in ("ended", "exited"):
+        return {"status": "error", "reason": "agent process exited", "reason_key": "exited",
+                "digest": "", "long_grace": False}
+
+    out_ms = term.get("extra", {}).get("last_output", {}).get("at_ms")
+    out_age = (now - int(out_ms) / 1000.0) if out_ms else None
+    stream_rev = str(term.get("stream_revision") or (out_ms or ""))
+    rc, out, _ = cmux("--json", "terminal", tid, "screen", "read", "--details")
+    screen = jload(out) if rc == 0 else None
+    if not isinstance(screen, dict):
+        if ag_state in ("idle", "done") and ps_state in (None, "idle"):
+            return {"status": "idle", "reason": "agent idle without hook", "reason_key": "agent_idle",
+                    "digest": "", "stream_rev": stream_rev, "long_grace": False}
+        return {"status": "unknown", "reason": "", "reason_key": "unknown",
+                "digest": "", "stream_rev": stream_rev, "long_grace": False}
+
+    cls = classify_terminal_screen(screen)
+    # Priority: explicit disconnect/error > idle/done > working (working NEVER masks disconnect banner).
+    if cls["screen_error"]:
+        return {"status": "error", "reason": cls["screen_error"], "reason_key": "disconnect",
+                "digest": cls["digest"], "stream_rev": stream_rev, "long_grace": False}
+    if not cls["active_spinner"] and (
+        (cls["prompt_idle"] and (out_age is None or out_age >= 5))
+        or (ag_state in ("idle", "done") and ps_state in (None, "idle"))
+    ):
+        reason = "idle prompt without hook" if cls["prompt_idle"] else "agent idle without hook"
+        return {"status": "idle", "reason": reason, "reason_key": "term_idle",
+                "digest": cls["digest"], "stream_rev": stream_rev, "long_grace": False}
+    if cls["active_spinner"] or ag_state == "working" or ps_state == "busy":
+        return {"status": "working", "reason": "working", "reason_key": "working",
+                "digest": cls["digest"], "stream_rev": stream_rev, "long_grace": cls["long_grace"]}
+    return {"status": "unknown", "reason": "", "reason_key": "unknown",
+            "digest": cls["digest"], "stream_rev": stream_rev, "long_grace": False}
+
+
+def apply_target_observation(lease, target, obs, now, baseline_only=False):
+    """Update per-target state inside registry lock; return wake event tuple or None."""
+    tid = target["id"]
+    targets = lease.setdefault("targets", {})
+    status = obs.get("status", "unknown")
+    digest = obs.get("digest") or ""
+    stream_rev = obs.get("stream_rev") or ""
+
+    if tid not in targets:
+        armed = (status == "working")
+        targets[tid] = {
+            "baseline_digest": digest,
+            "last_digest": digest,
+            "last_progress": now,
+            "last_status": status,
+            "armed": armed,
+            "epoch": 1,
+            "idle_strikes": 0,
+            "alerted_fp": "",
+        }
+        if baseline_only:
+            return None
+        # Newly discovered target after initial registration (e.g. new tab in workspace):
+        # working renews TTL; immediate error alerts once rather than being treated as history.
+        if status == "working":
+            lease["last_activity"] = max(lease.get("last_activity", now), now)
+            return None
+        if status == "error":
+            fp = "1:error:%s" % obs.get("reason_key", "error")
+            targets[tid]["alerted_fp"] = fp
+            return ("error", obs.get("reason", "error"), fp)
+        return None
+
+    st = targets[tid]
+    if status == "unknown":
+        return None
+
+    prev_digest = st.get("last_digest") or ""
+    progressed = bool(digest and prev_digest and digest != prev_digest)
+    if digest and not prev_digest:
+        st["last_digest"] = digest
+    if progressed:
+        st["last_digest"] = digest
+        st["last_progress"] = now
+        lease["last_activity"] = max(lease.get("last_activity", now), now)
+        if not st.get("armed") or st.get("alerted_fp"):
+            st["epoch"] = st.get("epoch", 1) + 1
+            st["alerted_fp"] = ""
+        st["armed"] = True
+        st["idle_strikes"] = 0
+
+    st["last_status"] = status
+    if status == "working":
+        if not st.get("armed"):
+            st["armed"] = True
+            st["epoch"] = st.get("epoch", 1) + 1
+            st["last_progress"] = now
+            st["alerted_fp"] = ""
+        st["idle_strikes"] = 0
+        stall_limit = lease.get("stall", DEFAULT_STALL)
+        if obs.get("long_grace"):
+            stall_limit = max(stall_limit, EXTENDED_STALL_MIN)
+        silent_for = now - st.get("last_progress", now)
+        if silent_for >= stall_limit:
+            fp = "%d:stall:%s" % (st.get("epoch", 1), st.get("last_digest") or "none")
+            if st.get("alerted_fp") != fp:
+                st["alerted_fp"] = fp
+                return ("stall", "no substantive progress for %s" % human(silent_for), fp)
+        return None
+
+    if status == "error":
+        if not st.get("armed") and not progressed:
+            return None
+        fp = "%d:error:%s" % (st.get("epoch", 1), obs.get("reason_key", "error"))
+        if st.get("alerted_fp") != fp:
+            st["alerted_fp"] = fp
+            st["idle_strikes"] = 0
+            return ("error", obs.get("reason", "error"), fp)
+        return None
+
+    if status == "idle":
+        if not st.get("armed"):
+            return None
+        if now - st.get("last_hook_at", 0) < LATE_HOOK_GRACE:
+            st["armed"] = False
+            st["idle_strikes"] = 0
+            return None
+        st["idle_strikes"] = st.get("idle_strikes", 0) + 1
+        needed = 1 if obs.get("reason_key") in ("agy_done", "claude_done") else 2
+        if st["idle_strikes"] < needed:
+            return None
+        fp = "%d:missed_hook:%s" % (st.get("epoch", 1), obs.get("reason_key", "idle"))
+        if st.get("alerted_fp") != fp:
+            st["alerted_fp"] = fp
+            st["armed"] = False
+            st["idle_strikes"] = 0
+            st["last_fallback_at"] = now
+            st["last_fallback_digest"] = digest
+            if stream_rev:
+                st["last_fallback_rev"] = stream_rev
+            return ("missed_hook", obs.get("reason", "idle without hook"), fp)
+    return None
+
+
+def record_hook_arrival(lease, target_id, now, current_rev="", current_digest=""):
+    """Coordinate real hook arrival with fallback probe state; suppress only same-turn late hooks."""
+    targets = lease.setdefault("targets", {})
+    st = targets.get(target_id)
+    if st is not None:
+        if (not st.get("armed") and st.get("last_fallback_at")
+                and now - st["last_fallback_at"] < LATE_HOOK_GRACE):
+            fb_rev = st.get("last_fallback_rev") or ""
+            fb_dig = st.get("last_fallback_digest") or ""
+            same_turn = (
+                (bool(fb_rev) and bool(current_rev) and current_rev == fb_rev)
+                or (bool(fb_dig) and bool(current_digest) and current_digest == fb_dig)
+                or (not current_rev and not current_digest)
+            )
+            if same_turn:
+                st["last_hook_at"] = now
+                return False
+        st["armed"] = False
+        st["idle_strikes"] = 0
+        st["last_hook_at"] = now
+        st["epoch"] = st.get("epoch", 1) + 1
+        st["alerted_fp"] = ""
+        st.pop("last_fallback_at", None)
+        st.pop("last_fallback_rev", None)
+        st.pop("last_fallback_digest", None)
+    else:
+        targets[target_id] = {
+            "baseline_digest": "",
+            "last_digest": "",
+            "last_progress": now,
+            "last_status": "idle",
+            "armed": False,
+            "epoch": 2,
+            "idle_strikes": 0,
+            "alerted_fp": "",
+            "last_hook_at": now,
+        }
+    return True
 
 
 def program_agent_state(topo, term_id):
@@ -1047,16 +1766,19 @@ def merged_queue(leases):
     items = {}
     for lease in leases:
         for item in lease["queue"]:
-            old = items.get(item["terminal"])
+            key = (item["terminal"], item.get("kind", "turn_end"))
+            old = items.get(key)
             if old is None:
-                items[item["terminal"]] = dict(item)
+                items[key] = dict(item)
             else:
                 old["count"] = old.get("count", 1) + item.get("count", 1)
                 old["at"] = max(old["at"], item["at"])
+                if item.get("reason"):
+                    old["reason"] = item["reason"]
     return list(items.values())
 
 
-def deliver_batch(leases, topo, wait=False):
+def deliver_batch(leases, topo, wait=False, notify_attention=True):
     """Deliver merged wake message outside the registry lock when supervisor is idle & draft-free."""
     sup = leases[0]["supervisor"]
     queue = merged_queue(leases)
@@ -1069,7 +1791,8 @@ def deliver_batch(leases, topo, wait=False):
     if state == "gone":
         return {lease["id"]: ("gone", detail) for lease in leases}
     if state != "idle":
-        request_attention(sup, len(queue))
+        if notify_attention:
+            request_attention(sup, len(queue))
         return {lease["id"]: ("queued", "supervisor %s (%s)" % (state, detail)) for lease in leases}
     text = wake_text(queue)
     if sup["terminal"].startswith("conv:"):
@@ -1080,18 +1803,53 @@ def deliver_batch(leases, topo, wait=False):
         if (isinstance(receipt, dict) and receipt.get("ok") is True and receipt.get("status") == "delivered"
                 and receipt.get("sessionId") == sid and receipt.get("target") in (sid, "local/" + sid)):
             return {lease["id"]: ("sent", text) for lease in leases}
-        request_attention(sup, len(queue))
+        if notify_attention:
+            request_attention(sup, len(queue))
         return {lease["id"]: ("queued", "conversation delivery receipt not confirmed") for lease in leases}
     if not input_empty(sup["terminal"]):
-        request_attention(sup, len(queue))
+        if notify_attention:
+            request_attention(sup, len(queue))
         return {lease["id"]: ("queued", "supervisor input has draft or cannot be verified empty") for lease in leases}
     rc, _, err = cmux("terminal", sup["terminal"], "send", "--text", text, "--wait", "none")
     if rc != 0:
-        request_attention(sup, len(queue))
+        if notify_attention:
+            request_attention(sup, len(queue))
         return {lease["id"]: ("queued", "terminal send failed rc=%s %s" % (rc, clean_name(err, 120))) for lease in leases}
     log("woke supervisor %s: merged %d lease(s), %d target(s), %s" % (
         clean_name(sup.get("tab_name")) or sup["terminal"][:12], len(leases), len(queue), text))
     return {lease["id"]: ("sent", text) for lease in leases}
+
+
+def flush_supervisor_batches(batches, topo, wait_term=None, notify_attention=True):
+    """Shared Phase 2+3 delivery loop used by both hook workers and timer fallback probes."""
+    notices = []
+    for sup_term in list(batches):
+        with delivery_lock(sup_term):
+            with registry(write=False) as reg:
+                fresh = [copy.deepcopy(x) for x in reg["leases"]
+                         if x["supervisor"]["terminal"] == sup_term and x["queue"]]
+            if not fresh:
+                continue
+            outcome = deliver_batch(
+                fresh, topo,
+                wait=bool(wait_term and sup_term == wait_term),
+                notify_attention=notify_attention,
+            )
+            with registry(write=True) as reg:
+                for lease in fresh:
+                    result, detail = outcome.get(lease["id"], ("queued", ""))
+                    if result == "sent":
+                        clear_delivered(reg, lease["id"], lease["queue"], time.time())
+                        log("lease %s: delivered wake (%s), %d item(s)" % (
+                            lease["id"], ", ".join(item["name"] for item in lease["queue"]), len(lease["queue"])))
+                    elif result == "gone":
+                        current = next((x for x in reg["leases"] if x["id"] == lease["id"]), None)
+                        if current is not None:
+                            notices.append(deregister(reg, current, detail, topo))
+                    else:
+                        log("lease %s: %s, kept %d queued item(s)" % (
+                            lease["id"], detail, len(lease["queue"])))
+    return notices
 
 
 def clear_delivered(reg, lease_id, delivered, now):
@@ -1101,10 +1859,11 @@ def clear_delivered(reg, lease_id, delivered, now):
         return
     sent = {}
     for item in delivered:
-        sent.setdefault(item["terminal"], []).append(item)
+        key = (item["terminal"], item.get("kind", "turn_end"))
+        sent.setdefault(key, []).append(item)
     kept = []
     for item in lease["queue"]:
-        batch = sent.get(item["terminal"])
+        batch = sent.get((item["terminal"], item.get("kind", "turn_end")))
         if not batch:
             kept.append(item)
             continue
@@ -1150,6 +1909,7 @@ def cmd_worker(args):
     term = None
     agent_session = getattr(args, "agent_session", None)
     agy_session = getattr(args, "agy_session", None)
+    claude_session = getattr(args, "claude_session", None)
     session_name = getattr(args, "session_name", "") or ""
     if args.terminal:
         term, how = args.terminal, "env"
@@ -1170,6 +1930,20 @@ def cmd_worker(args):
             "session_id": sid,
             "tab_id": None,
             "tab_name": agy_session_title(sid),
+            "ws_id": None,
+            "ws_name": "",
+        }
+    elif claude_session:
+        sid = claude_session.strip().lower()
+        if not is_uuid(sid):
+            return
+        how = "claude session id"
+        me = {
+            "id": "claude:%s" % sid,
+            "kind": "claude_session",
+            "session_id": sid,
+            "tab_id": None,
+            "tab_name": claude_session_title(sid),
             "ws_id": None,
             "ws_name": "",
         }
@@ -1207,37 +1981,30 @@ def cmd_worker(args):
                   and (not me.get("tab_id") or me.get("tab_id") not in sup_tabs)
                   and in_scope(lease, me)):
                 event_info = me
-                if lease["scope"]["kind"] == "agy_session" and lease["scope"].get("name"):
+                if lease["scope"]["kind"] in ("agy_session", "claude_session") and lease["scope"].get("name"):
                     event_info = dict(me, tab_name=lease["scope"]["name"])
+                cur_rev = ""
+                cur_dig = ""
+                if event_info.get("kind") == "agy_session":
+                    _st = agy_session_state(event_info["session_id"])
+                    cur_dig = _st["digest"] if _st else ""
+                elif event_info.get("kind") == "claude_session":
+                    _st = claude_session_state(event_info["session_id"])
+                    cur_dig = _st["digest"] if _st else ""
+                elif event_info["id"] in topo.terms:
+                    _tm = topo.terms[event_info["id"]]
+                    cur_rev = str(_tm.get("stream_revision") or (_tm.get("extra", {}).get("last_output", {}).get("at_ms") or ""))
+                if not record_hook_arrival(lease, event_info["id"], now, current_rev=cur_rev, current_digest=cur_dig):
+                    log("lease %s: late hook for %s suppressed (already woken by fallback probe)" % (
+                        lease["id"], clean_name(event_info["tab_name"]) or event_info["id"][:12]))
+                    continue
                 if enqueue(reg, lease, event_info, now):
                     log("lease %s: target %s finished turn (%s)" % (
                         lease["id"], clean_name(event_info["tab_name"]) or event_info["id"][:12], how))
                     batches.setdefault(lease["supervisor"]["terminal"], []).append(copy.deepcopy(lease))
 
-    # Phase 2: per-supervisor delivery lock outside global registry lock.
-    for sup_term in list(batches):
-        with delivery_lock(sup_term):
-            with registry(write=False) as reg:
-                fresh = [copy.deepcopy(x) for x in reg["leases"]
-                         if x["supervisor"]["terminal"] == sup_term and x["queue"]]
-            if not fresh:
-                continue
-            outcome = deliver_batch(fresh, topo, wait=bool(term and sup_term == term))
-            # Phase 3: short lock write-back subtracting only delivered sequence IDs.
-            with registry(write=True) as reg:
-                for lease in fresh:
-                    result, detail = outcome.get(lease["id"], ("queued", ""))
-                    if result == "sent":
-                        clear_delivered(reg, lease["id"], lease["queue"], time.time())
-                        log("lease %s: delivered wake (%s), %d item(s)" % (
-                            lease["id"], ", ".join(item["name"] for item in lease["queue"]), len(lease["queue"])))
-                    elif result == "gone":
-                        current = next((x for x in reg["leases"] if x["id"] == lease["id"]), None)
-                        if current is not None:
-                            notices.append(deregister(reg, current, detail, topo))
-                    else:
-                        log("lease %s: %s, kept %d queued item(s) and requested attention" % (
-                            lease["id"], detail, len(lease["queue"])))
+    # Phase 2 & 3: shared per-supervisor delivery lock & sequence write-back.
+    notices += flush_supervisor_batches(batches, topo, wait_term=term, notify_attention=True)
     send_notices(notices)
 
 
@@ -1303,9 +2070,10 @@ def cmd_add(args):
         ("tab", args.tab),
         ("workspace", args.workspace),
         ("agy_session", getattr(args, "agy_session", None)),
+        ("claude_session", getattr(args, "claude_session", None)),
     ) if v]
     if len(chosen) != 1:
-        sys.exit("specify exactly one target: --tab <tab>, --workspace <workspace>, or --agy-session <uuid>")
+        sys.exit("specify exactly one target: --tab <tab>, --workspace <workspace>, --agy-session <uuid>, or --claude-session <uuid>")
     kind, selector = chosen[0]
     hint = None
     if kind == "agy_session":
@@ -1317,6 +2085,12 @@ def cmd_add(args):
             sys.exit("target session is the supervisor's own Antigravity session")
         scope_name = clean_name(getattr(args, "name", "") or "") or agy_session_title(sid)
         hit = {"id": sid, "name": scope_name}
+    elif kind == "claude_session":
+        sid = selector.strip().lower()
+        if not is_uuid(sid):
+            sys.exit("--claude-session requires a full 36-character UUID: %s" % selector)
+        scope_name = clean_name(getattr(args, "name", "") or "") or claude_session_title(sid)
+        hit = {"id": sid, "name": scope_name}
     else:
         hit, hits = topo.resolve(kind, selector)
         if hit is None:
@@ -1327,6 +2101,8 @@ def cmd_add(args):
             sys.exit("target tab is the supervisor's own tab")
     now = time.time()
     ttl = args.ttl if args.ttl and args.ttl > 0 else DEFAULT_TTL
+    probe = args.probe if getattr(args, "probe", None) and args.probe > 0 else DEFAULT_PROBE
+    stall = args.stall if getattr(args, "stall", None) and args.stall > 0 else DEFAULT_STALL
     with registry(write=True) as reg:
         lease = next((x for x in reg["leases"]
                       if x["supervisor"]["terminal"] == term and x["scope"]["kind"] == kind
@@ -1335,24 +2111,48 @@ def cmd_add(args):
         if renewed:
             lease["last_activity"] = now
             lease["ttl"] = ttl
-            if kind == "agy_session" and getattr(args, "name", None):
+            if getattr(args, "probe", None) and args.probe > 0:
+                lease["probe"] = probe
+            if getattr(args, "stall", None) and args.stall > 0:
+                lease["stall"] = stall
+            if kind in ("agy_session", "claude_session") and getattr(args, "name", None):
                 lease["scope"]["name"] = clean_name(args.name) or lease["scope"].get("name", "")
         else:
             lease = {
                 "id": uuid.uuid4().hex[:12],
                 "scope": {"kind": kind, "id": hit["id"], "name": clean_name(hit.get("name"))},
-                "created_at": now, "last_activity": now, "ttl": ttl, "queue": [], "last_event": {},
-                "seq": 0,
+                "created_at": now, "last_activity": now, "ttl": ttl, "probe": probe, "stall": stall,
+                "queue": [], "last_event": {}, "seq": 0, "targets": {},
             }
             reg["leases"].append(lease)
         lease["supervisor"] = {
             "terminal": term, "tab": me["tab_id"], "tab_name": clean_name(me["tab_name"]),
             "workspace": me["ws_id"], "workspace_name": clean_name(me["ws_name"]),
         }
+        reg_snap = copy.deepcopy(reg)
+        lease_snap = copy.deepcopy(lease)
+    # Capture initial per-target baseline outside the registry lock (preserves existing target state on renew).
+    baseline_targets = scope_targets(reg_snap, lease_snap, topo)
+    baseline_obs = [(t, observe_target(topo, t, now)) for t in baseline_targets]
+    if baseline_obs:
+        with registry(write=True) as reg:
+            cur = next((x for x in reg["leases"] if x["id"] == lease["id"]), None)
+            if cur is not None:
+                for t, obs in baseline_obs:
+                    if t["id"] not in cur.get("targets", {}):
+                        apply_target_observation(cur, t, obs, now, baseline_only=True)
     ensure_timer(lease["id"])
     # Check terminal state strictly after persisting the lease to avoid race misses.
     if kind == "agy_session":
         hint = agy_session_turn_hint(hit["id"])
+    elif kind == "claude_session":
+        hint = claude_session_turn_hint(hit["id"])
+    elif baseline_obs:
+        for t, obs in baseline_obs:
+            if obs["status"] == "error":
+                hint = "hint: target '%s' already shows an error (%s); inspect immediately" % (
+                    clean_name(t.get("tab_name") or t["id"][:12]), obs.get("reason", "error"))
+                break
     if renewed:
         print("renewed lease %s: scope %s, expires in %s" % (lease["id"], scope_label(lease), human(ttl)))
         if hint:
@@ -1421,25 +2221,103 @@ def cmd_tick(_args):
     print("checked %d lease(s), deregistered %d, remaining %d" % (before, before - after, after))
 
 
+def probe_lease_once(lease_id, topo, now):
+    """Run one read-only target health probe for lease_id; deliver alerts/retries via shared 3-phase lock."""
+    with registry(write=False) as reg:
+        lease_snap = next((copy.deepcopy(x) for x in reg["leases"] if x["id"] == lease_id), None)
+        reg_snap = copy.deepcopy(reg)
+    if lease_snap is None:
+        return False
+    targets = scope_targets(reg_snap, lease_snap, topo)
+    snap_targets = lease_snap.get("targets") or {}
+    observed = []
+    for t in targets:
+        prev = snap_targets.get(t["id"]) or {}
+        marker = (prev.get("epoch"), prev.get("last_hook_at", 0))
+        observed.append((t, observe_target(topo, t, now), marker))
+    live_ids = {t["id"] for t in targets}
+
+    new_batches = {}
+    retry_batches = {}
+    notices = []
+    deferred_done = (False, False)
+    with registry(write=True) as reg:
+        cur = next((x for x in reg["leases"] if x["id"] == lease_id), None)
+        if cur is None:
+            return False
+        enqueued_any = False
+        cur_targets = cur.get("targets") or {}
+        for t, obs, marker in observed:
+            # Guard against stale outside-lock sample overwriting a hook processed concurrently.
+            cur_st = cur_targets.get(t["id"]) or {}
+            if (cur_st.get("epoch"), cur_st.get("last_hook_at", 0)) != marker:
+                continue
+            ev = apply_target_observation(cur, t, obs, now, baseline_only=False)
+            if ev is not None:
+                kind, reason, fp = ev
+                if enqueue(reg, cur, t, now, kind=kind, reason=reason, fingerprint=fp, renew_ttl=False):
+                    enqueued_any = True
+                    log("lease %s: probe detected %s on %s (%s)" % (
+                        cur["id"], kind, clean_name(t.get("tab_name")) or t["id"][:12], reason))
+        # Detect previously armed targets that vanished from a live snapshot (e.g. crashed/exited).
+        if topo is not None and cur["scope"]["kind"] in ("tab", "workspace"):
+            for tid, st in list(cur_targets.items()):
+                if tid in live_ids or not st.get("armed"):
+                    continue
+                fp = "%d:error:vanished" % st.get("epoch", 1)
+                if st.get("alerted_fp") != fp:
+                    st["alerted_fp"] = fp
+                    st["armed"] = False
+                    info = {"id": tid, "tab_name": cur["scope"].get("name") or tid[:12]}
+                    if enqueue(reg, cur, info, now, kind="error", reason="target disappeared while active",
+                               fingerprint=fp, renew_ttl=False):
+                        enqueued_any = True
+                        log("lease %s: armed target %s vanished while active" % (cur["id"], tid[:12]))
+        if topo is not None and enqueued_any:
+            new_batches.setdefault(cur["supervisor"]["terminal"], []).append(copy.deepcopy(cur))
+        elif topo is not None and cur.get("queue"):
+            retry_batches.setdefault(cur["supervisor"]["terminal"], []).append(copy.deepcopy(cur))
+        else:
+            notices += tick(reg, topo, now)
+            alive = any(x["id"] == lease_id for x in reg["leases"])
+            deferred_done = (True, alive)
+    if not new_batches and not retry_batches:
+        send_notices(notices)
+        return deferred_done[1]
+
+    if new_batches:
+        notices += flush_supervisor_batches(new_batches, topo, notify_attention=True)
+    if retry_batches:
+        notices += flush_supervisor_batches(retry_batches, topo, notify_attention=False)
+    with registry(write=True) as reg:
+        notices += tick(reg, topo, time.time())
+        alive = any(x["id"] == lease_id for x in reg["leases"])
+    send_notices(notices)
+    return alive
+
+
 def cmd_timer(args):
-    next_topo = 0.0
+    next_probe = 0.0
     while True:
         now = time.time()
         with registry(write=False) as reg:
             lease = next((x for x in reg["leases"] if x["id"] == args.id), None)
-            remaining = lease.get("last_activity", 0) + lease.get("ttl", DEFAULT_TTL) - now if lease else 0
+            if lease:
+                remaining = lease.get("last_activity", 0) + lease.get("ttl", DEFAULT_TTL) - now
+                probe_interval = lease.get("probe", DEFAULT_PROBE)
+            else:
+                remaining = 0
+                probe_interval = DEFAULT_PROBE
         if lease is None:
             return
-        if remaining <= 0 or now >= next_topo:
+        if remaining <= 0 or now >= next_probe:
             topo = snapshot()
-            with registry(write=True) as reg:
-                notices = tick(reg, topo, time.time())
-                alive = any(x["id"] == args.id for x in reg["leases"])
-            send_notices(notices)
-            next_topo = time.time() + 300
+            alive = probe_lease_once(args.id, topo, time.time())
+            next_probe = time.time() + probe_interval
             if not alive:
                 return
-        time.sleep(min(max(remaining, 1), 60))
+        sleep_for = min(remaining, max(next_probe - time.time(), 0))
+        time.sleep(min(max(sleep_for, 1), 60))
 
 
 # ---------- Adapter Install / Uninstall / Doctor ----------
@@ -1938,6 +2816,7 @@ def main():
     worker.add_argument("--terminal")
     worker.add_argument("--agent-session")
     worker.add_argument("--agy-session")
+    worker.add_argument("--claude-session")
     worker.add_argument("--session-name")
     worker.add_argument("--codex-session")
     worker.add_argument("--cwd")
@@ -1946,9 +2825,12 @@ def main():
     add.add_argument("--tab", help="Target cmux tab name or id")
     add.add_argument("--workspace", help="Target cmux workspace name or id")
     add.add_argument("--agy-session", help="External Antigravity session 36-char UUID")
-    add.add_argument("--name", help="Display name override (with --agy-session)")
+    add.add_argument("--claude-session", help="External Claude Code session 36-char UUID (e.g. Antigravity IDE / VS Code)")
+    add.add_argument("--name", help="Display name override (with --agy-session or --claude-session)")
     add.add_argument("--supervisor", help="Supervisor term_... or conv:<uuid> (auto-detected by default)")
     add.add_argument("--ttl", type=int, help="Inactivity expiry seconds (default: 14400 = 4h)")
+    add.add_argument("--probe", type=int, help="Local health probe interval seconds (default: 120 = 2m)")
+    add.add_argument("--stall", type=int, help="No-progress stall threshold seconds (default: 1800 = 30m)")
 
     stop = sub.add_parser("stop", help="Deregister active lease(s)")
     stop.add_argument("--id", help="Specific lease id")

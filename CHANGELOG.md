@@ -2,6 +2,14 @@
 
 All notable changes to `agent-watchdog` are documented here.
 
+## [0.2.0] - 2026-12-21
+
+### Added
+- **In-lease local low-frequency liveness probe (`--probe 120`, `--stall 1800`):** closes the silent-disconnect and missed-hook blind spot (e.g. Codex `stream disconnected before completion` or Claude Code `API Error: fetch failed` aborting without firing `Stop`). Runs read-only inside the existing per-lease timer (zero extra daemons, zero LLM calls, never sends keystrokes to targets) with priority **disconnect/error/exit > missed-hook idle (2 consecutive probes) > stall (30m default; 90m grace for `Compacting context` / `xhigh` / long tests) > working**.
+- **Anti-false-positive & anti-spam engineering:** strips ANSI/spinner glyphs/elapsed timers to hash substantive progress (spinner ticks never fake progress or renew TTL), slices only the latest turn above the bottom prompt (historical errors above a newer user prompt are ignored), baselines historical idle workspace tabs (`armed=False`), deduplicates alerts via persisted `(epoch, kind, reason)` fingerprints, coordinates late `Stop` hooks by turn `stream_revision`/digest without swallowing the next real turn, and rolls `last_activity` forward on genuine progress past 4h.
+- **External Claude Code session supervision (`--claude-session <36-char-uuid>`):** supervises Claude Code running inside Antigravity IDE, VS Code, or standalone terminals outside `cmux` via `Stop` hook routing (`hook_event_name == "Stop"` + `/.claude/` transcript) and read-only `.jsonl` transcript probing (`turn_duration` / `stop_hook_summary` / `isApiErrorMessage`, ignoring trailing `cost-state` bookkeeping records).
+- **Concurrency & shutdown safety:** shared 3-phase `flush_supervisor_batches()` for both hooks and timer probes, `topo is None` graceful deferral without crashing timers, stale outside-lock sample rejection via `(epoch, last_hook_at)` markers, vanished active target alerts, and 10-minute deferred deregistration (`closing_since`) while undelivered alerts remain queued for a live supervisor.
+
 ## [0.1.2] - 2026-12-21
 
 ### Fixed
