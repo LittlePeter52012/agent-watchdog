@@ -1204,6 +1204,87 @@ class TestLivenessProbeAndExternalSessions(unittest.TestCase):
             assert mod.apply_target_observation(lease, target, dict(finished, digest="new"), now + 251)[0] == "missed_hook"
 
 
+    def test_reflow_does_not_renew_or_wake_and_same_text_new_input_still_wakes(self):
+        import textwrap
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            reply = (
+                "Completed verification of both live and public watchdog scripts; "
+                "all checks passed cleanly with zero warnings."
+            )
+
+            def make_screen(text, width):
+                wrapped = []
+                for para in text.split("\n"):
+                    wrapped.extend(textwrap.wrap(para, width=width, break_long_words=True, break_on_hyphens=False) or [""])
+                lines = wrapped + ["", "❯ ", "─" * width]
+                return {
+                    "text": "\n".join(lines),
+                    "cursor_row": len(wrapped) + 1,
+                    "cursor_col": 2,
+                    "cursor_visible": True,
+                }
+
+            c172 = mod.classify_terminal_screen(make_screen(reply, 172))
+            c72 = mod.classify_terminal_screen(make_screen(reply, 72))
+            self.assertTrue(c172["prompt_idle"])
+            self.assertTrue(c72["prompt_idle"])
+            self.assertEqual(c172["digest"], c72["digest"])
+
+            # Multi-line output wrapping past 16 rows + CJK/URL mid-word wrap must keep identical digest.
+            long_reply = "\n".join(
+                "Item %02d verified: https://example.com/agent-toolkit/verify/step-%02d/report-ok-status-summary" % (i, i)
+                for i in range(12)
+            )
+            self.assertEqual(
+                mod.classify_terminal_screen(make_screen(long_reply, 172))["digest"],
+                mod.classify_terminal_screen(make_screen(long_reply, 72))["digest"],
+            )
+
+            target = {"id": "term_a", "kind": "terminal"}
+            for widths in ((172, 172, 172), (172, 72, 72)):
+                lease = {"last_activity": 100}
+                mod.apply_target_observation(lease, target, {"status": "working", "digest": "work", "input_at": 80}, 90, baseline_only=True)
+                mod.record_hook_arrival(lease, "term_a", 100, current_rev="10", current_digest="")
+                lease["last_activity"] = 100
+                for t, w in zip((120, 240, 360), widths):
+                    cls = mod.classify_terminal_screen(make_screen(reply, w))
+                    obs = {"status": "idle", "reason_key": "term_idle", "digest": cls["digest"], "input_at": 80}
+                    self.assertIsNone(mod.apply_target_observation(lease, target, obs, t))
+                self.assertEqual(lease["last_activity"], 100)
+                self.assertFalse(lease["targets"]["term_a"]["armed"])
+
+            # Genuine new turn with the exact same reply text (new input_at after settled idle) must still wake.
+            lease_same = {"last_activity": 100}
+            mod.apply_target_observation(lease_same, target, {"status": "working", "digest": "work", "input_at": 80}, 90, baseline_only=True)
+            mod.record_hook_arrival(lease_same, "term_a", 100, current_rev="10", current_digest="")
+            lease_same["last_activity"] = 100
+            d_same = c172["digest"]
+            self.assertIsNone(mod.apply_target_observation(lease_same, target, {"status": "idle", "reason_key": "term_idle", "digest": d_same, "input_at": 80}, 120))
+            self.assertIsNone(mod.apply_target_observation(lease_same, target, {"status": "idle", "reason_key": "term_idle", "digest": d_same, "input_at": 200}, 240))
+            self.assertEqual(lease_same["last_activity"], 240)
+            ev_same = mod.apply_target_observation(lease_same, target, {"status": "idle", "reason_key": "term_idle", "digest": d_same, "input_at": 200}, 360)
+            self.assertIsNotNone(ev_same)
+            self.assertEqual(ev_same[0], "missed_hook")
+            self.assertIsNone(mod.apply_target_observation(lease_same, target, {"status": "idle", "reason_key": "term_idle", "digest": d_same, "input_at": 200}, 480))
+
+            # Genuine new turn with different output and disconnect after idle must both still alert.
+            lease_new = {"last_activity": 100}
+            mod.apply_target_observation(lease_new, target, {"status": "working", "digest": "work", "input_at": 80}, 90, baseline_only=True)
+            mod.record_hook_arrival(lease_new, "term_a", 100, current_rev="10", current_digest="")
+            self.assertIsNone(mod.apply_target_observation(lease_new, target, {"status": "idle", "reason_key": "term_idle", "digest": d_same, "input_at": 80}, 120))
+            d_new = mod.classify_terminal_screen(make_screen(reply + " Second round done.", 72))["digest"]
+            self.assertIsNone(mod.apply_target_observation(lease_new, target, {"status": "idle", "reason_key": "term_idle", "digest": d_new, "input_at": 200}, 240))
+            ev_new = mod.apply_target_observation(lease_new, target, {"status": "idle", "reason_key": "term_idle", "digest": d_new, "input_at": 200}, 360)
+            self.assertIsNotNone(ev_new)
+            self.assertEqual(ev_new[0], "missed_hook")
+
+            err_cls = mod.classify_terminal_screen(make_screen("■ stream disconnected before completion: Transport error", 72))
+            self.assertIn("stream disconnected", err_cls["screen_error"])
+            ev_err = mod.apply_target_observation(lease_new, target, {"status": "error", "reason": err_cls["screen_error"], "reason_key": "disconnect", "digest": err_cls["digest"], "input_at": 200}, 480)
+            self.assertIsNotNone(ev_err)
+            self.assertEqual(ev_err[0], "error")
+
+
 class TestPublicPrivacyHygiene(unittest.TestCase):
     def test_no_machine_paths_or_secret_tokens(self):
         forbidden = [

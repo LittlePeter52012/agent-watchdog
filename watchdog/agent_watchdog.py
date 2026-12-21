@@ -1339,9 +1339,11 @@ def classify_terminal_screen(screen):
         re.search(r"\bxhigh\b", ln, re.I) and STATUS_BAR_RE.search(ln) for ln in rows[-8:]
     )
 
-    norm_lines = [_normalize_line(ln) for ln in tail]
+    norm_lines = [_normalize_line(ln) for ln in turn_lines]
     norm_lines = [ln for ln in norm_lines if ln]
-    digest = hashlib.sha256("\n".join(norm_lines).encode("utf-8", "replace")).hexdigest()[:16] if norm_lines else ""
+    norm_text = re.sub(r"\s+", "", DYNAMIC_TIMER_RE.sub("", " ".join(norm_lines)))
+    digest_src = norm_text[-512:] if len(norm_text) > 512 else norm_text
+    digest = hashlib.sha256(digest_src.encode("utf-8", "replace")).hexdigest()[:16] if digest_src else ""
     return {
         "prompt_idle": prompt_idle,
         "active_spinner": active_spinner,
@@ -1487,15 +1489,15 @@ def observe_target(topo, target, now):
     if not isinstance(screen, dict):
         if ag_state in ("idle", "done") and ps_state in (None, "idle"):
             return {"status": "idle", "reason": "agent idle", "reason_key": "agent_idle",
-                    "digest": "", "stream_rev": stream_rev, "long_grace": False}
+                    "digest": "", "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
         return {"status": "unknown", "reason": "", "reason_key": "unknown",
-                "digest": "", "stream_rev": stream_rev, "long_grace": False}
+                "digest": "", "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
 
     cls = classify_terminal_screen(screen)
     # Priority: explicit disconnect/error > idle/done > working (working NEVER masks disconnect banner).
     if cls["screen_error"]:
         return {"status": "error", "reason": cls["screen_error"], "reason_key": "disconnect",
-                "digest": cls["digest"], "stream_rev": stream_rev, "long_grace": False}
+                "digest": cls["digest"], "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
     if not cls["active_spinner"] and (
         (cls["prompt_idle"] and (out_age is None or out_age >= 5))
         or (ag_state in ("idle", "done") and ps_state in (None, "idle"))
@@ -1505,9 +1507,9 @@ def observe_target(topo, target, now):
                 "digest": cls["digest"], "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
     if cls["active_spinner"] or ag_state == "working" or ps_state == "busy":
         return {"status": "working", "reason": "working", "reason_key": "working",
-                "digest": cls["digest"], "stream_rev": stream_rev, "long_grace": cls["long_grace"]}
+                "digest": cls["digest"], "stream_rev": stream_rev, "input_at": input_at, "long_grace": cls["long_grace"]}
     return {"status": "unknown", "reason": "", "reason_key": "unknown",
-            "digest": cls["digest"], "stream_rev": stream_rev, "long_grace": False}
+            "digest": cls["digest"], "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
 
 
 def apply_target_observation(lease, target, obs, now, baseline_only=False):
@@ -1517,12 +1519,15 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
     status = obs.get("status", "unknown")
     digest = obs.get("digest") or ""
     stream_rev = obs.get("stream_rev") or ""
+    input_at = obs.get("input_at", 0) or 0
 
     if tid not in targets:
         armed = (status == "working")
         targets[tid] = {
             "baseline_digest": digest,
+            "baseline_at": now,
             "last_digest": digest,
+            "last_input_at": input_at,
             "last_progress": now,
             "last_status": status,
             "armed": armed,
@@ -1550,12 +1555,24 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
 
     prev_status = st.get("last_status")
     prev_digest = st.get("last_digest") or ""
-    if prev_status == "hook" and status == "idle" and obs.get("input_at", 0) <= st.get("last_hook_at", 0):
+    last_input_at = st.get("last_input_at", 0) or 0
+    last_hook_at = st.get("last_hook_at", 0) or 0
+    if prev_status == "hook" and status == "idle" and input_at <= last_hook_at:
         st.update(last_status="idle", last_digest=digest)
+        if input_at > last_input_at:
+            st["last_input_at"] = input_at
         return None
+    input_floor = (
+        max(last_input_at, last_hook_at)
+        if (last_input_at or last_hook_at)
+        else (st.get("baseline_at") or st.get("last_progress") or 0)
+    )
+    new_input = bool(input_at and input_at > input_floor)
+    if input_at > last_input_at:
+        st["last_input_at"] = input_at
     first_result = (prev_status == "unknown" and obs.get("reason_key") in ("agy_done", "claude_done")
                     and obs.get("mtime", now) >= lease.get("created_at", 0))
-    progressed = bool(digest and prev_digest and digest != prev_digest) or first_result
+    progressed = bool(digest and prev_digest and digest != prev_digest) or first_result or new_input
     if prev_status == "hook" and status == "idle":
         progressed = True
     if digest and not prev_digest:
