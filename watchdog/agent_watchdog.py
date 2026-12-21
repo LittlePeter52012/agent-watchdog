@@ -243,13 +243,17 @@ LONG_GRACE_RE = re.compile(
 ERROR_BANNER_RE = re.compile(
     r"^\s*(?:[■⎿✕✖⚠●×!❌⏺]\ufe0f?\s*)*(?:(?:error|unexpected error|network error):\s*)?"
     r"(?:stream\s+disconnected(?:\s+before\s+completion)?|transport\s+error|error\s+decoding\s+response\s+body"
-    r"|there\s+was\s+a\s+network\s+issue(?:\s+connecting\s+to\s+the\s+server)?"
     r"|connection\s+reset|connection\s+error|econnreset|econnrefused|etimedout|broken\s+pipe|failed\s+to\s+reconnect"
     r"|fetch\s+failed|socket\s+hang\s+up|request\s+timed\s+out|could\s+not\s+connect|stream\s+ended\s+unexpectedly"
     r"|api\s+error|overloaded(?:_error)?|rate_limit_error|internal\s+server\s+error"
     r"|http\s+50[234]|status\s+(?:code\s+)?(?:5\d\d|529)|encountered\s+an\s+error|fatal\s+error|request\s+failed|interrupted\s*·)",
     re.IGNORECASE,
 )
+AGY_NETWORK_ERR_RE = re.compile(
+    r"^\s*⚠\ufe0f?\s+there\s+was\s+a\s+network\s+issue\s+connecting\s+to\s+the\s+server\b",
+    re.IGNORECASE,
+)
+AGY_ERROR_ID_RE = re.compile(r"^\s*error\s+id\s*:\s*\S+", re.IGNORECASE)
 PLACEHOLDER_RE = re.compile(
     r'^(?:Ask\s+\w+\s+to\s+do\s+anything|Type\s+a\s+message|Send\s+a\s+message|What\s+would\s+you\s+like|Try\s+")',
     re.IGNORECASE,
@@ -1390,6 +1394,27 @@ def classify_terminal_screen(screen):
         if idx >= len(tail) - 6 and ERROR_BANNER_RE.search(ln):
             last_error_idx = idx
             last_error_line = clean_name(ln, 80)
+
+    # AGY network error block requires leading ⚠ banner + trailing "Error ID:" at turn end
+    # (supports narrow-width wrapping while rejecting prose quotes or diagnostic replies).
+    content_tail = [(idx, ln) for idx, ln in enumerate(tail) if not STATUS_BAR_RE.search(ln)]
+    if len(content_tail) >= 2:
+        eid_pos = None
+        if AGY_ERROR_ID_RE.search(content_tail[-1][1]):
+            eid_pos = len(content_tail) - 1
+        elif (len(content_tail) >= 3 and AGY_ERROR_ID_RE.search(content_tail[-2][1])
+              and re.fullmatch(r"[A-Za-z0-9_-]{4,}", content_tail[-1][1].strip())):
+            eid_pos = len(content_tail) - 2
+        if eid_pos is not None:
+            for start in range(max(0, eid_pos - 4), eid_pos):
+                if re.match(r"^\s*⚠\ufe0f?\s+", content_tail[start][1]):
+                    joined = " ".join(ln.strip() for _, ln in content_tail[start:eid_pos])
+                    if AGY_NETWORK_ERR_RE.search(joined):
+                        err_idx = content_tail[eid_pos][0]
+                        if err_idx >= last_error_idx:
+                            last_error_idx = err_idx
+                            last_error_line = clean_name(joined, 80)
+                        break
 
     screen_error = last_error_line if (last_error_idx >= 0 and last_error_idx > last_spinner_idx) else ""
     active_spinner = (last_spinner_idx >= 0 and not screen_error)

@@ -1375,9 +1375,32 @@ class TestLivenessProbeAndExternalSessions(unittest.TestCase):
                 "⚠️ There was a network issue connecting to the server, please try again.\n"
                 "Error ID: 00000000-0000-0000-0000-000000000002"
             )
+            err_scr_wrap40 = make_scr(
+                "❯ check report\n"
+                "⚠ There was a network issue connecting\n"
+                "to the server, please try again.\n"
+                "Error ID: 00000000-0000-0000-0000-\n"
+                "000000000003"
+            )
             prose_scr = make_scr(
                 "❯ explain fix\n"
                 "Handled quoted banner '⚠ There was a network issue connecting to the server, please try again.' cleanly."
+            )
+            prose_line_start = make_scr(
+                "❯ status update\n"
+                "There was a network issue earlier, but it is resolved.\n"
+                "The upload succeeded and all checks passed."
+            )
+            prose_standalone_quote = make_scr(
+                "❯ diagnostics\n"
+                "⚠ There was a network issue connecting to the server, please try again.\n"
+                "All checks passed."
+            )
+            prose_quote_with_id = make_scr(
+                "❯ diagnostics\n"
+                "⚠ There was a network issue connecting to the server, please try again.\n"
+                "Error ID: 00000000-0000-0000-0000-000000000001\n"
+                "Fixed and all checks passed."
             )
             resumed_scr = make_scr(
                 "⚠ There was a network issue connecting to the server, please try again.\n"
@@ -1395,6 +1418,10 @@ class TestLivenessProbeAndExternalSessions(unittest.TestCase):
             cur_screen[0] = err_scr_fe0f
             obs_fe0f = mod.observe_target(topo, target, now)
             self.assertEqual(obs_fe0f["status"], "error")
+            cur_screen[0] = err_scr_wrap40
+            obs_wrap = mod.observe_target(topo, target, now)
+            self.assertEqual(obs_wrap["status"], "error")
+            self.assertEqual(obs_wrap["reason_key"], "disconnect")
 
             lease = {"last_activity": now - 30}
             mod.apply_target_observation(lease, target, {"status": "working", "digest": "w0", "input_at": now - 90}, now - 30, baseline_only=True)
@@ -1412,9 +1439,15 @@ class TestLivenessProbeAndExternalSessions(unittest.TestCase):
             self.assertIsNotNone(ev_next)
             self.assertEqual(ev_next[0], "missed_hook")
 
-            cur_screen[0] = prose_scr
-            obs_prose = mod.observe_target(topo, target, now + 480)
-            self.assertEqual(obs_prose["status"], "idle")
+            for scr in (prose_scr, prose_line_start, prose_standalone_quote, prose_quote_with_id):
+                cur_screen[0] = scr
+                topo.terms["term_a"]["extra"]["last_input"] = {"at_ms": int((now - 90) * 1000)}
+                obs_p = mod.observe_target(topo, target, now + 480)
+                self.assertEqual(obs_p["status"], "idle")
+                l_ok = {"last_activity": now}
+                mod.apply_target_observation(l_ok, target, {"status": "working", "digest": "w0", "input_at": now - 90}, now - 30, baseline_only=True)
+                mod.record_hook_arrival(l_ok, "term_a", now, current_rev="10", current_digest="")
+                self.assertIsNone(mod.apply_target_observation(l_ok, target, obs_p, now + 120))
 
 
 class TestPublicPrivacyHygiene(unittest.TestCase):
