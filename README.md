@@ -13,7 +13,7 @@
 </picture>
 
 <p align="center">
-  <strong>Let one coding agent supervise another safely — wakes your reviewer on finish, disconnect, or stall, and stays quiet while you're typing.</strong>
+  <strong>Let a second AI supervise your coding agent: wakes your AI reviewer on finish, disconnect, or stall to audit every requirement against real output and send missed items back until the job is actually done.</strong>
 </p>
 
 <p align="center">
@@ -38,13 +38,19 @@
 
 ## Why agent-watchdog
 
-When one AI coding agent supervises or reviews another long-running agent task, naive setups break in three ways:
+When you hand a multi-step task to a coding agent (like Claude Code or Antigravity), it often **drops one or two requirements or declares "done" without verifying edge cases**. If you have a **second AI subscription** (for example, Codex reviewing Claude Code or Antigravity), you can let that second AI act as an independent supervisor — reading the real deliverables, auditing every original requirement, and sending concrete gaps right back to the worker agent in a loop until everything actually passes, without you babysitting the screen.
 
-- **Wasteful polling loops:** agents spawn background `sleep` scripts that burn tokens, miss turn completions due to race conditions, or linger after the task closes.
-- **Clobbered input:** blind keystroke injection overwrites the user's half-typed prompt or interrupts an active response.
-- **One-shot supervision:** after one review round, the supervisor exits and never wakes when the worker finishes the requested fixes.
+<p align="center">
+  <img alt="Two-AI supervision loop: when Agent A finishes or drops, agent-watchdog wakes Agent B to audit requirements and bounce missed items back until every check passes" src="assets/readme/agent-watchdog-story-en.png" width="100%">
+</p>
 
-`agent-watchdog` replaces polling with **scoped leases + native turn-completion hooks** (Python 3.9+ standard library only, **zero third-party dependencies**, no persistent daemon). When any watched target finishes a turn, its hook wakes the supervisor *only if* the supervisor is idle and its input box is empty — otherwise the event queues cleanly and flushes automatically when the supervisor finishes its own turn.
+Making that two-AI review loop reliable in practice usually breaks in three places:
+
+- **Wasteful polling loops:** the supervisor spawns background `sleep` scripts that burn tokens, miss completions due to race conditions, or linger after the task closes.
+- **Clobbered input:** blind keystroke injection overwrites a half-typed draft or interrupts an active review.
+- **One-shot supervision:** after sending feedback once, the supervisor exits and never wakes when the worker finishes the fixes.
+
+`agent-watchdog` turns that two-AI review loop into **scoped leases + native turn-completion hooks + a calm local read-only probe** (Python 3.9+ standard library only, **zero third-party dependencies**, no persistent daemon). Whenever the worker finishes a turn, disconnects, or stalls, the watchdog wakes the supervisor AI to audit and either approve or send back fixes — queueing cleanly if the supervisor is busy or has a draft.
 
 ## What makes it different
 
