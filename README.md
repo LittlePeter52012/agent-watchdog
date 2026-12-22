@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://github.com/LittlePeter52012/agent-watchdog/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/LittlePeter52012/agent-watchdog?style=flat-square&color=0d9488"></a>
-  <a href="LICENSE"><img alt="AGPL-3.0-only License" src="https://img.shields.io/badge/license-AGPL--3.0--only-22c55e?style=flat-square"></a>
+  <a href="LICENSE"><img alt="Apache-2.0 License" src="https://img.shields.io/badge/license-Apache--2.0-22c55e?style=flat-square"></a>
   <img alt="Python 3.9+ stdlib only" src="https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-0891b2?style=flat-square">
   <img alt="macOS and Linux" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-64748b?style=flat-square">
   <img alt="Hook-first with local probe" src="https://img.shields.io/badge/design-hook--first%20%C2%B7%20local%20probe-0f766e?style=flat-square">
@@ -215,5 +215,7 @@ Security reporting instructions are in [SECURITY.md](SECURITY.md).
 
 ## License
 
-`agent-watchdog` is licensed under the [GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`).
+`agent-watchdog` is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`), with mandatory attribution preserved in [NOTICE](NOTICE).
 Copyright © 2026 LittlePeter52012.
+
+You may freely use, modify, and redistribute this project (including in corporate environments), provided that you retain the copyright statement, [LICENSE](LICENSE), and [NOTICE](NOTICE) attribution file, and state any modifications made. Versions previously released under `AGPL-3.0-only` remain available under their original release terms.

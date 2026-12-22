@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://github.com/LittlePeter52012/agent-watchdog/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/LittlePeter52012/agent-watchdog?style=flat-square&color=0d9488"></a>
-  <a href="LICENSE"><img alt="AGPL-3.0-only License" src="https://img.shields.io/badge/license-AGPL--3.0--only-22c55e?style=flat-square"></a>
+  <a href="LICENSE"><img alt="Apache-2.0 License" src="https://img.shields.io/badge/license-Apache--2.0-22c55e?style=flat-square"></a>
   <img alt="Python 3.9+ 仅标准库" src="https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-0891b2?style=flat-square">
   <img alt="macOS 与 Linux" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-64748b?style=flat-square">
   <img alt="钩子优先 · 本地探活兜底" src="https://img.shields.io/badge/design-hook--first%20%C2%B7%20local%20probe-0f766e?style=flat-square">
@@ -215,5 +215,7 @@ python3 -m unittest discover -s tests -v
 
 ## 开源协议
 
-本项目基于 [GNU Affero General Public License v3](LICENSE)（`AGPL-3.0-only`）开源。
+本项目采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）开源，署名信息见 [NOTICE](NOTICE)。
 Copyright © 2026 LittlePeter52012.
+
+你可以自由使用、修改和二次分发（含个人及企业环境），但须按条款保留版权声明、[LICENSE](LICENSE) 与 [NOTICE](NOTICE) 署名文件，并对修改文件做出显著说明。此前按 `AGPL-3.0-only` 发布的版本继续适用其发布时的原许可条款。

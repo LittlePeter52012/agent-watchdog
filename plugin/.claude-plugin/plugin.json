@@ -3,7 +3,7 @@
   "version": "0.2.1",
   "description": "Lease-based cross-agent supervision protocol and CLI skill (read-only verification, two-tier rejection discipline, zero shell polling).",
   "author": { "name": "LittlePeter52012" },
-  "license": "AGPL-3.0-only",
+  "license": "Apache-2.0",
   "homepage": "https://github.com/LittlePeter52012/agent-watchdog",
   "keywords": [
     "ai-agents",
