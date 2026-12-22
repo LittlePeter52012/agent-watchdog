@@ -1353,6 +1353,58 @@ class TestLivenessProbeAndExternalSessions(unittest.TestCase):
             self.assertEqual(mod._screen_digest_relation(c_v172["digest"], c_mid["digest"]), "different")
 
 
+    def test_idle_resize_with_truncated_output(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            topo = sample_topo(mod)
+            target = {"kind": "terminal", "id": "term_a"}
+            term = topo.terms["term_a"]
+            program = {"app": "antigravity", "state": "done", "updated_seq": "107", "updated_at_ms": "100000"}
+            term["extra"].update(program_status=[program], last_input={"at_ms": 80000})
+
+            def idle(now, width, result="Report saved"):
+                # Resizing shortens both a tool summary and a filename.
+                tool = "● Called 4 tools (read, search, inspect...)" if width == 80 else "● Called 4 tools (read, search...)"
+                filename = "example.html" if width == 80 else "example.htm"
+                lines = [tool, result, filename, "─" * width, ">", "─" * width]
+                screen = dict(cols=width, rows=32, cursor_row=4, cursor_col=2, cursor_visible=True, text="\n".join(lines))
+                term["stream_revision"] = str(now)
+                term["extra"]["last_output"] = {"at_ms": (now - 10) * 1000}
+                mod.cmux = lambda *args: (0, json.dumps(screen), "")
+                return mod.observe_target(topo, target, now)
+
+            lease = {"last_activity": 100}
+            mod.record_hook_arrival(lease, "term_a", 100, current_rev="10")
+            for now, width in [(120, 80), (240, 68), (360, 68), (480, 80), (600, 80)]:
+                event = mod.apply_target_observation(lease, target, idle(now, width), now)
+                assert event is None, (now, event)
+                assert lease["last_activity"] == 100, (now, lease["last_activity"])
+                assert not lease["targets"]["term_a"]["armed"]
+                lease = json.loads(json.dumps(lease))
+
+            # A real next turn can finish between probes, including during a resize.
+            program["updated_seq"] = "109"
+            assert mod.apply_target_observation(lease, target, idle(720, 68, "New report"), 720) is None
+            assert lease["last_activity"] == 720
+            # A resize between the two idle samples must not reset or delay the alert.
+            event = mod.apply_target_observation(lease, target, idle(840, 80, "New report"), 840)
+            assert event and event[0] == "missed_hook"
+
+            # A late hook after another redraw still belongs to the same fallback.
+            assert mod.apply_target_observation(lease, target, idle(870, 68, "New report"), 870) is None
+            assert not mod.record_hook_arrival(lease, "term_a", 880, current_rev="870")
+
+            # A resize with the same result must not hide a new input.
+            term["extra"]["last_input"] = {"at_ms": 900000}
+            assert mod.apply_target_observation(lease, target, idle(960, 80, "New report"), 960) is None
+            assert lease["last_activity"] == 960
+            event = mod.apply_target_observation(lease, target, idle(1080, 80, "New report"), 1080)
+            assert event and event[0] == "missed_hook"
+
+            # Preserve the screen-based fallback if cmux has no completion marker.
+            term["extra"]["program_status"] = []
+            assert mod.apply_target_observation(lease, target, idle(1200, 68, "Another reply"), 1200) is None
+            assert lease["last_activity"] == 1200
+
     def test_agy_network_error_banner_and_prose_guard(self):
         with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
             now = time.time()

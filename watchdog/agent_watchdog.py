@@ -476,7 +476,8 @@ def valid_target_state(st):
     for key in ("last_progress", "last_hook_at", "last_fallback_at"):
         if key in st and not is_num(st[key]):
             return False
-    for key in ("baseline_digest", "last_digest", "alerted_fp", "last_fallback_digest", "last_fallback_rev", "last_status"):
+    for key in ("baseline_digest", "last_digest", "alerted_fp", "last_fallback_digest", "last_fallback_rev",
+                "last_status", "idle_marker", "screen_size"):
         if key in st and not isinstance(st[key], str):
             return False
     return True
@@ -1497,6 +1498,27 @@ def scope_targets(reg, lease, topo):
     return targets
 
 
+def _idle_terminal_view(term, screen):
+    """Identify the idle program update and viewport. A redraw also changes stream_revision."""
+    cols = screen.get("cols") or term.get("cols")
+    rows = screen.get("rows") or term.get("rows")
+    if not (cols and rows):
+        return "", ""
+    for item in term.get("extra", {}).get("program_status") or ():
+        if not isinstance(item, dict):
+            continue
+        app = str(item.get("app") or "").lower()
+        state = str(item.get("state") or "").lower()
+        if app not in AGENT_APPS or not state:
+            continue
+        seq = str(item.get("updated_seq") or "")
+        stamp = str(item.get("updated_at_ms") or "")
+        if state in ("idle", "done") and (seq.isdigit() or stamp.isdigit()):
+            return f"{app}:{state}:{seq}:{stamp}", f"{cols}x{rows}"
+        break
+    return "", ""
+
+
 def observe_target(topo, target, now):
     """Read-only observation of a single target (runs strictly outside the registry lock)."""
     kind = target.get("kind")
@@ -1585,7 +1607,9 @@ def observe_target(topo, target, now):
         or (ag_state in ("idle", "done") and ps_state in (None, "idle"))
     ):
         reason = "idle prompt" if cls["prompt_idle"] else "agent idle"
+        idle_marker, screen_size = _idle_terminal_view(term, screen)
         return {"status": "idle", "reason": reason, "reason_key": "term_idle",
+                "idle_marker": idle_marker, "screen_size": screen_size,
                 "digest": cls["digest"], "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
     if cls["active_spinner"] or ag_state == "working" or ps_state == "busy":
         return {"status": "working", "reason": "working", "reason_key": "working",
@@ -1602,6 +1626,8 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
     digest = obs.get("digest") or ""
     stream_rev = obs.get("stream_rev") or ""
     input_at = obs.get("input_at", 0) or 0
+    idle_marker = obs.get("idle_marker", "")
+    screen_size = obs.get("screen_size", "")
 
     if tid not in targets:
         armed = (status == "working")
@@ -1610,6 +1636,8 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
             "baseline_at": now,
             "last_digest": digest,
             "last_input_at": input_at,
+            "idle_marker": idle_marker,
+            "screen_size": screen_size,
             "last_progress": now,
             "last_status": status,
             "armed": armed,
@@ -1637,6 +1665,9 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
 
     prev_status = st.get("last_status")
     prev_digest = st.get("last_digest") or ""
+    resized = (prev_status == status == "idle" and idle_marker and idle_marker == st.get("idle_marker")
+               and screen_size and st.get("screen_size") and screen_size != st["screen_size"])
+    st.update(idle_marker=idle_marker, screen_size=screen_size)
     last_input_at = st.get("last_input_at", 0) or 0
     last_hook_at = st.get("last_hook_at", 0) or 0
     if prev_status == "hook" and status == "idle" and input_at <= last_hook_at:
@@ -1650,6 +1681,11 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
         else (st.get("baseline_at") or st.get("last_progress") or 0)
     )
     new_input = bool(input_at and input_at > input_floor)
+    if resized and not new_input and digest:
+        # A resize can truncate tool summaries. Rebase without interrupting pending idle confirmation.
+        prev_digest = st["last_digest"] = digest
+        if st.get("last_fallback_at") and not st.get("armed"):
+            st.update(last_fallback_digest=digest, last_fallback_rev=stream_rev)
     if input_at > last_input_at:
         st["last_input_at"] = input_at
     first_result = (prev_status == "unknown" and obs.get("reason_key") in ("agy_done", "claude_done")
