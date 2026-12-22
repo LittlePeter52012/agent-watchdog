@@ -215,7 +215,7 @@ Security reporting instructions are in [SECURITY.md](SECURITY.md).
 
 ## License
 
-`agent-watchdog` is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`), with mandatory attribution preserved in [NOTICE](NOTICE).
+`agent-watchdog` (`main` branch) is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`), with informational attribution in [NOTICE](NOTICE).
 Copyright © 2026 LittlePeter52012.
 
-You may freely use, modify, and redistribute this project (including in corporate environments), provided that you retain the copyright statement, [LICENSE](LICENSE), and [NOTICE](NOTICE) attribution file, and state any modifications made. Versions previously released under `AGPL-3.0-only` remain available under their original release terms.
+Under Section 4 of the Apache License 2.0, redistributions (with or without modifications) must include a copy of [LICENSE](LICENSE), prominent notices on any modified files, and applicable copyright/attribution notices in source form; distributed derivative works must include a readable copy of applicable attribution notices from [NOTICE](NOTICE) in a `NOTICE` file, accompanying source/documentation, or a third-party notices display (private use or modification alone does not trigger redistribution notice obligations, and `NOTICE` does not add terms to the License). This license does not grant trademark rights (Section 6). Earlier releases (including `v0.2.1`) remain under each tag's original `AGPL-3.0-only` `LICENSE`.
