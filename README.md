@@ -13,7 +13,7 @@
 </picture>
 
 <p align="center">
-  <strong>Let a second AI supervise your coding agent: wakes your AI reviewer on finish, disconnect, or stall to audit every requirement against real output and send missed items back until the job is actually done.</strong>
+  <strong>Two-AI supervision loop: the CLI sends a wake cue when your worker agent finishes, drops, or stalls; a second AI reviewer follows the bundled rule to audit every requirement, send gaps back to re-check, and close on pass or escalate to you if the same issue fails twice.</strong>
 </p>
 
 <p align="center">
@@ -38,10 +38,10 @@
 
 ## Why agent-watchdog
 
-When you hand a multi-step task to a coding agent (like Claude Code or Antigravity), it often **drops one or two requirements or declares "done" without verifying edge cases**. If you have a **second AI subscription** (for example, Codex reviewing Claude Code or Antigravity), you can let that second AI act as an independent supervisor — reading the real deliverables, auditing every original requirement, and sending concrete gaps right back to the worker agent in a loop until everything actually passes, without you babysitting the screen.
+When you hand a multi-step task to a coding agent (like Claude Code or Antigravity), it often **drops one or two requirements or declares "done" without verifying edge cases**. If you have a **second AI subscription** (for example, Codex reviewing Claude Code or Antigravity), that second AI can follow the bundled review rule to audit real deliverables, send concrete gaps back to the worker, and re-verify after fixes — **closing cleanly when all requirements pass, or stopping and escalating to you if the same issue fails twice** (never looping forever).
 
 <p align="center">
-  <img alt="Two-AI supervision loop: when Agent A finishes or drops, agent-watchdog wakes Agent B to audit requirements and bounce missed items back until every check passes" src="assets/readme/agent-watchdog-story-en.png" width="100%">
+  <img alt="Two-AI supervision loop: CLI wakes Agent B on finish or drop; Agent B audits requirements per rule, returns missed items to re-check, and closes on pass or escalates to you after 2 tries on the same issue" src="assets/readme/agent-watchdog-story-en.png" width="100%">
 </p>
 
 Making that two-AI review loop reliable in practice usually breaks in three places:
@@ -50,7 +50,7 @@ Making that two-AI review loop reliable in practice usually breaks in three plac
 - **Clobbered input:** blind keystroke injection overwrites a half-typed draft or interrupts an active review.
 - **One-shot supervision:** after sending feedback once, the supervisor exits and never wakes when the worker finishes the fixes.
 
-`agent-watchdog` turns that two-AI review loop into **scoped leases + native turn-completion hooks + a calm local read-only probe** (Python 3.9+ standard library only, **zero third-party dependencies**, no persistent daemon). Whenever the worker finishes a turn, disconnects, or stalls, the watchdog wakes the supervisor AI to audit and either approve or send back fixes — queueing cleanly if the supervisor is busy or has a draft.
+`agent-watchdog` cleanly separates the **CLI wake layer** from the **Supervisor AI review rule** (Python 3.9+ stdlib only, **zero third-party dependencies**, no persistent daemon): the **CLI only sends a wake cue** via scoped leases, turn-completion hooks, and a local read-only probe (queueing politely if the supervisor is busy or has a draft); the **Supervisor AI** follows the bundled `SKILL.md`/rule preset to audit read-only, send batched feedback back to the worker, and stop on pass or after 2 rejections on the same issue.
 
 ## What makes it different
 
@@ -159,9 +159,7 @@ You can migrate the **Watchdog Supervisor** workflow (read-only verification, tw
 
 ## How it works
 
-<p align="center">
-  <img alt="How agent-watchdog works: hook-first wakeup with local read-only probe and draft-safe delivery gate" src="assets/readme/agent-watchdog-story-en.png" width="100%">
-</p>
+`agent-watchdog` separates **wakeup signaling (CLI)** from **auditing & handback (Supervisor AI rule)**:
 
 1. **Lease-first ordering:** `agent-watchdog add` atomically persists the lease and starts a lightweight per-lease expiry timer (exits automatically on `stop`, scope closure, or 4h idle).
 2. **Ultra-fast hook path:** When a target ends its turn, `agent-watchdog hook` exits `0` immediately (<40 ms) if no leases are active; otherwise it spawns a detached one-shot worker and returns immediately so the host agent never blocks.
