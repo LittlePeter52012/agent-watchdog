@@ -2,6 +2,14 @@
 
 All notable changes to `agent-watchdog` are documented here.
 
+## [0.2.2] - 2026-12-25
+
+### Fixed
+- Make the terminal screen digest reflow-invariant, so resizing a terminal tab no longer renews the lease or reports a missed hook. A new prompt with the same text as the previous turn is still detected.
+- Match the latest turn when a finite-height viewport clips the top of reflowed output.
+- Keep idle terminal resizes that truncate tool and file names from renewing leases or repeating alerts.
+- Report the Antigravity network-issue banner as a disconnect on the first probe. Require the warning banner together with a trailing `Error ID`, so quoted or explanatory prose does not trigger an alert.
+
 ## [0.2.1] - 2026-12-21
 
 ### Fixed
