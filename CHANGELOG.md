@@ -4,6 +4,9 @@ All notable changes to `agent-watchdog` are documented here.
 
 ## [0.2.2] - 2026-12-25
 
+### Changed
+- **License:** relicensed from `AGPL-3.0-only` to `Apache-2.0`. `LICENSE` and `plugin/LICENSE` now contain the Apache License 2.0, a new `NOTICE` (and `plugin/NOTICE`) carries the attribution notice, and the `license` field in `plugin/.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` is now `Apache-2.0`. Releases up to and including `v0.2.1` remain under the `AGPL-3.0-only` license shipped with each tag.
+
 ### Fixed
 - Make the terminal screen digest reflow-invariant, so resizing a terminal tab no longer renews the lease or reports a missed hook. A new prompt with the same text as the previous turn is still detected.
 - Match the latest turn when a finite-height viewport clips the top of reflowed output.
