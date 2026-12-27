@@ -58,7 +58,7 @@
 |---|---|
 | **按范围租约** | 支持盯单个 `cmux` 标签（`--tab`）、整个工作区（`--workspace`）、外部 Antigravity 会话（`--agy-session <UUID>`）及 Antigravity IDE / VS Code 内外部 Claude Code 会话（`--claude-session <UUID>`） |
 | **钩子优先 + 本地探活兜底** | 轮次结束钩子为主，租约计时进程每 2 分钟（`--probe 120`）纯本地只读探活一次（绝不向目标发按键、不调用模型），自动捕获断连报错（如 Codex `stream disconnected`、Claude `API Error: fetch failed`）、漏钩子空闲与停滞（`--stall 1800`，`Compacting`/`xhigh` 宽限 90 分钟） |
-| **终端与对话双模** | 同时支持 `cmux` 终端监军与原生对话标签监军（校验 `session-idle-facts-v1` 后走 `agent send` 原生投递） |
+| **多终端互通后端** | 原生支持 **`cmux 2.0+`**（终端与对话标签）、通用 **`tmux`**（macOS/Linux 任意终端：Terminal.app、iTerm2、Ghostty、WezTerm、VS Code 终端、SSH）以及 **普通终端 `inbox`（`wait`/`ack`）** 无复用器模式 |
 | **草稿感知与排队** | 键入前校验光标、提示符、分隔线/占位语与 `End` 键回读（兼容 Claude Code IDE `[⧉ ...]` 徽章、多行草稿与附件草稿），检测到草稿或忙碌时先排队，空闲后再补送 |
 | **三段式短锁并发** | 登记表短锁 + 每监军独立投递锁 + 序号扣减队列，合并并发唤醒且绝不误删投递期间新到达的事件 |
 | **多工具钩子预设** | 内置 **Claude Code**、**Codex**、**Antigravity**、**Gemini CLI**、**Cursor**、**OpenCode** 6 端适配器，支持 `--dry-run`、改前自动备份与无痕 `uninstall` |
@@ -68,14 +68,13 @@
 
 **环境要求：** macOS 或 Linux，Bash、Git、Python 3.9+（仅标准库，macOS 自带 `/usr/bin/python3` 即可运行）。
 
-**自动唤醒的 `cmux` 能力要求：** 租约自动唤醒需要支持 `cmux --json session current snapshot`（返回 `workspaces`/`tabs`/`terminals`/`agents`）、`terminal <id> screen read --details`、`terminal send` 与 `CMUX_TUI_TERMINAL_ID` 的 **`cmux 2.0+`（`cmux-tui`）** 版本（对话标签还需 `session-idle-facts-v1` 与 `agent send`）。使用前可用一条命令自检：
+**多终端后端选择（`--backend auto|cmux|tmux|inbox`）：**
 
-```bash
-cmux --json session current snapshot
-```
-
-> [!IMPORTANT]
-> 其他或较旧的 `cmux` 发行版（例如 `v0.65.x`，其 `cmux session` 仅含 `move`/`restore` 而无 `session current snapshot`）不支持自动登记租约，执行 `agent-watchdog add` 会退出并提示 `cannot read cmux snapshot`。在此类环境或未安装 `cmux` 时，请直接使用下方的**可迁移 Skill 与规则预设**并退回手工复唤（依然禁止后台轮询脚本）。
+| 后端 | 适用终端 | 能力说明 |
+|---|---|---|
+| **`tmux`** | macOS/Linux 任意终端（Terminal.app、iTerm2、Ghostty、WezTerm、VS Code、SSH） | 通过 `$TMUX_PANE` 自动识别；支持 `--pane`、`--tab`（窗口多面板）、`--workspace`（会话）、只读 `capture-pane` 探活、草稿/复制模式/`synchronize-panes` 保守拦截与 `send-keys` 唤醒 |
+| **`cmux`** | `cmux 2.0+`（支持 `session current snapshot`） | 完整终端与原生对话标签监督、`End` 键草稿回读校验与 `cmux attention` 提醒 |
+| **`inbox`** | 任意普通终端（无需安装 `cmux` 或 `tmux`） | 配合 `--claude-session <uuid>` / `--agy-session <uuid>`，唤醒事件写入 `$STATE/inbox/` 并触发系统通知，另一终端用 `agent-watchdog wait --ack` 阻塞接收 |
 
 ### 1. 安装 CLI
 
@@ -104,16 +103,23 @@ agent-watchdog doctor
 
 ### 3. 登记一份监军租约
 
-在监军所在的终端或 `cmux` 对话中运行：
+在监军所在的终端（`tmux` 面板、`cmux` 标签/对话或任意普通终端）中运行：
 
 ```bash
+# 在 tmux 中（macOS/Linux 任意终端通用，自动识别 $TMUX_PANE）
+agent-watchdog add --pane "%1"
+agent-watchdog add --tab "worker-window"        # 盯守窗口内全部非监军面板
+
+# 在 cmux 2.0+ 中
 agent-watchdog add --tab "feature-worker"
-# 或盯守整个工作区
 agent-watchdog add --workspace "release-prep"
-# 或盯守外部 Antigravity 桌面 App / IDE 会话
+
+# 在任意普通终端中（无需 cmux/tmux，inbox + wait/ack 模式）
+agent-watchdog add --backend inbox --claude-session "11112222-3333-4444-5555-666677778888" --name "ide-fix"
+agent-watchdog wait --ack                       # 阻塞等待完工/断连/停滞唤醒
+
+# 盯守外部 Antigravity 桌面 App / IDE 会话（cmux / tmux / inbox 均支持）
 agent-watchdog add --agy-session "12345678-1234-1234-1234-123456789abc" --name "release-check"
-# 或盯守外部 Claude Code 会话（如 Antigravity IDE / VS Code 内会话）
-agent-watchdog add --claude-session "11112222-3333-4444-5555-666677778888" --name "ide-fix"
 ```
 
 查看状态或随时停盯：
@@ -130,7 +136,7 @@ agent-watchdog stop
 
 在临时 cmux 工作区中，用模拟终端和日志回放核对了断连、忙时排队、空闲补送、迟到钩子与跨轮漏报。未主动切断实际模型连接。
 
-本公开仓库 `v0.2.2` 的全部 6 端适配器均已通过 **36 项全隔离单元/回归测试**（临时 `HOME`、封闭模拟 `cmux`、Python 3.9 与 3.12+、含空格路径实跑、兄弟钩子防误删、断连/漏钩子/停滞探活及外部 `--claude-session` / `--agy-session` 状态机）。为避免把私有原版历史实测与独立公开版混淆，下表如实区分来源与公开版当前测试范围：
+本公开仓库 `v0.3.0` 的全部 6 端适配器与三套终端后端（`cmux` / `tmux` / `inbox`）均已通过 **43 项全隔离单元/回归测试**（临时 `HOME`、封闭模拟 `cmux`/`tmux`、Python 3.9 与 3.12+、含空格路径实跑、兄弟钩子防误删、`tmux` 多面板与草稿/复制模式防护、普通终端 `inbox` `wait`/`ack`、断连/漏钩子/停滞探活及外部 `--claude-session` / `--agy-session` 状态机）。为避免把私有原版历史实测与独立公开版混淆，下表如实区分来源与公开版当前测试范围：
 
 | 工具 | 适配器 ID | 配置文件 | 钩子事件 | 公开版 `v0.2.2` 验证状态与边界 |
 |---|---|---|---|---|

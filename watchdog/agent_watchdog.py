@@ -90,7 +90,8 @@ def hook():
         read_stdin()  # Drain stdin so upstream writers never block on a closed pipe.
         args = ["--terminal", term]
     else:
-        raw = read_stdin(first_wait=0.2)
+        tmux_pane = (os.environ.get("TMUX_PANE") or "").strip()
+        raw = read_stdin(first_wait=0.05 if tmux_pane else 0.2)
         try:
             data = json.loads(raw.decode("utf-8", "replace"))
         except Exception:
@@ -116,8 +117,27 @@ def hook():
                 session_name = os.environ.get("ACPMUX_SESSION_NAME") or ""
                 if session_name:
                     args += ["--session-name", session_name]
+        if args is None and tmux_pane:
+            args = ["--tmux-pane", tmux_pane]
+            raw_tmux = (os.environ.get("TMUX") or "").strip()
+            if raw_tmux:
+                parts = raw_tmux.split(",")
+                if len(parts) >= 2:
+                    args += ["--tmux-server", "%s:%s" % (parts[0], parts[1])]
+            if isinstance(data, dict):
+                session = data.get("session_id")
+                transcript = str(data.get("transcript_path") or "")
+                if (isinstance(session, str) and is_uuid(session.strip())
+                        and "/.claude/" in transcript
+                        and str(data.get("hook_event_name") or data.get("hookEventName") or "") == "Stop"):
+                    args += ["--claude-session", session.strip().lower()]
+                else:
+                    raw_conv = data.get("conversationId") or data.get("conversation_id")
+                    data_conv = raw_conv.strip().lower() if isinstance(raw_conv, str) else ""
+                    if data_conv and is_uuid(data_conv) and not transcript:
+                        args += ["--agy-session", data_conv]
         if args is None:
-            # External hooks without cmux terminal/conversation env vars:
+            # External hooks without cmux/tmux terminal env vars:
             # 1) Codex app-server daemon (identified via /.codex/sessions/)
             # 2) External Claude Code session (e.g. Antigravity IDE / VS Code / standalone terminal)
             # 3) External Antigravity APP / IDE / standalone CLI session
@@ -184,6 +204,7 @@ import hashlib
 import math
 import re
 import shlex
+import shutil
 import subprocess
 import time
 import unicodedata
@@ -221,6 +242,8 @@ DEDUPE_SECONDS = 2.0
 PROMPT_MARKS = "❯›>"
 SEPARATORS = set("─━═")
 VALID_EVENT_KINDS = ("turn_end", "error", "missed_hook", "stall")
+VALID_BACKENDS = ("cmux", "tmux", "inbox")
+VALID_SCOPE_KINDS = ("tab", "workspace", "pane", "agy_session", "claude_session")
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 SPINNER_CHARS_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒◴◷◶◵⣾⣽⣻⢿⡿⣟⣯⣷✶✳✢✽✻]+")
@@ -407,6 +430,83 @@ def cmux(*args, timeout=6):
         return None, "", str(exc)
 
 
+def tmux_cli():
+    return (os.environ.get("AGENT_WATCHDOG_TMUX_CLI")
+            or os.environ.get("TMUX_CLI")
+            or shutil.which("tmux")
+            or "tmux")
+
+
+def tmux(*args, timeout=6):
+    try:
+        done = subprocess.run([tmux_cli(), *args], capture_output=True, text=True, timeout=timeout)
+        return done.returncode, done.stdout, done.stderr
+    except Exception as exc:
+        return None, "", str(exc)
+
+
+def tmux_socket_id():
+    raw = (os.environ.get("TMUX") or "").strip()
+    if not raw:
+        return ""
+    parts = raw.split(",")
+    return "%s:%s" % (parts[0], parts[1]) if len(parts) >= 2 else parts[0]
+
+
+def lease_backend(lease):
+    b = lease.get("backend") if isinstance(lease, dict) else None
+    return b if b in VALID_BACKENDS else "cmux"
+
+
+def inbox_dir():
+    return STATE / "inbox"
+
+
+def inbox_path(sup_term):
+    key = hashlib.sha256(sup_term.encode("utf-8", "replace")).hexdigest()[:16]
+    return inbox_dir() / ("%s.jsonl" % key)
+
+
+def append_inbox_event(sup_term, record):
+    try:
+        d = inbox_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        with inbox_path(sup_term).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def read_inbox_events(sup_term):
+    p = inbox_path(sup_term)
+    if not p.is_file():
+        return []
+    out = []
+    try:
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            item = jload(line)
+            if isinstance(item, dict):
+                out.append(item)
+    except OSError:
+        return []
+    return out
+
+
+def os_notify(title, body):
+    if os.environ.get("AGENT_WATCHDOG_NO_OS_NOTIFY") == "1":
+        return
+    try:
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            script = 'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run'
+            subprocess.run(["osascript", "-e", script, "--", title, body],
+                           capture_output=True, text=True, timeout=3)
+        elif shutil.which("notify-send"):
+            subprocess.run(["notify-send", title, body], capture_output=True, text=True, timeout=3)
+    except Exception:
+        pass
+
+
 def jload(text):
     try:
         return json.loads(text)
@@ -489,12 +589,16 @@ def valid_lease(item):
     scope = item.get("scope")
     sup = item.get("supervisor")
     if not (isinstance(item.get("id"), str) and item["id"]
-            and isinstance(scope, dict) and scope.get("kind") in ("tab", "workspace", "agy_session", "claude_session")
+            and isinstance(scope, dict) and scope.get("kind") in VALID_SCOPE_KINDS
             and isinstance(scope.get("id"), str) and scope["id"]
             and (scope.get("kind") not in ("agy_session", "claude_session")
                  or (is_uuid(scope["id"]) and scope["id"] == scope["id"].lower()))
             and isinstance(sup, dict) and isinstance(sup.get("terminal"), str) and sup["terminal"]
             and isinstance(item.get("queue"), list) and all(valid_queue_item(q) for q in item["queue"])):
+        return False
+    if "backend" in item and item["backend"] not in VALID_BACKENDS:
+        return False
+    if "inbox_acked_seq" in item and not is_int(item["inbox_acked_seq"]):
         return False
     if "last_activity" in item and not is_num(item["last_activity"]):
         return False
@@ -579,11 +683,15 @@ def human(seconds):
 
 def notify(title, body, surface=None):
     args = ["notify", "--title", title, "--body", body]
-    if surface:
+    if surface and not str(surface).startswith(("inbox:", "%")):
         rc, _, _ = cmux(*args, "--surface", surface)
         if rc == 0:
             return
-    cmux(*args)
+    if not str(surface or "").startswith(("inbox:", "%")):
+        rc, _, _ = cmux(*args)
+        if rc == 0:
+            return
+    os_notify(title, body)
 
 
 def agy_session_title(sid):
@@ -849,13 +957,20 @@ def acpmux_session_meta(session_id):
 # ---------- cmux Topology ----------
 
 class Topology:
-    def __init__(self, snap):
+    def __init__(self, snap, backend="cmux", server_id=""):
+        self.backend = backend
+        self.server_id = server_id
         self.agents = snap.get("agents", [])
         self.terms = {t["id"]: t for t in snap.get("terminals", []) if "id" in t}
         self.tabs = {t["id"]: t for t in snap.get("tabs", []) if "id" in t}
         self.panes = {p["id"]: p for p in snap.get("panes", []) if "id" in p}
         self.screens = {s["id"]: s for s in snap.get("screens", []) if "id" in s}
         self.workspaces = {w["id"]: w for w in snap.get("workspaces", []) if "id" in w}
+        self.tab_terms = {}
+        for tid, term in self.terms.items():
+            tab_id = term.get("tab_id")
+            if tab_id:
+                self.tab_terms.setdefault(tab_id, []).append(tid)
 
     def info(self, term_id):
         term = self.terms.get(term_id)
@@ -865,11 +980,12 @@ class Topology:
         pane = self.panes.get(tab.get("pane_id"), {})
         screen = self.screens.get(pane.get("screen_id"), {})
         ws = self.workspaces.get(screen.get("workspace_id"), {})
+        tab_name = term.get("title") or tab.get("name") or "" if self.backend == "tmux" else (tab.get("name") or "")
         return {
             "id": term_id,
             "lifecycle": term.get("lifecycle"),
             "tab_id": tab.get("id"),
-            "tab_name": tab.get("name") or "",
+            "tab_name": tab_name,
             "ws_id": ws.get("id"),
             "ws_name": ws.get("name") or "",
         }
@@ -995,6 +1111,15 @@ class Topology:
         return None, ("evidence matched %d terminals" % len(both)) if both else "no matching terminal"
 
     def resolve(self, kind, selector):
+        if kind == "pane":
+            hits = [x for x in self.terms.values()
+                    if x["id"] == selector or x.get("title") == selector]
+            if not hits and len(selector) >= 2:
+                hits = [x for x in self.terms.values() if x["id"].startswith(selector)]
+            if len(hits) != 1:
+                return None, hits
+            t = hits[0]
+            return {"id": t["id"], "name": t.get("title") or self.tabs.get(t.get("tab_id"), {}).get("name") or t["id"]}, hits
         items = self.tabs if kind == "tab" else self.workspaces
         hits = [x for x in items.values() if x["id"] == selector or x.get("name") == selector]
         if not hits and len(selector) >= 4:
@@ -1007,18 +1132,135 @@ class Topology:
 def snapshot():
     rc, out, _ = cmux("--json", "session", "current", "snapshot", timeout=8)
     snap = jload(out) if rc == 0 else None
-    return Topology(snap) if isinstance(snap, dict) else None
+    return Topology(snap, backend="cmux") if isinstance(snap, dict) else None
+
+
+TMUX_LIST_FMT = (
+    "#{session_id}\t#{session_name}\t#{window_id}\t#{window_name}\t#{pane_id}\t"
+    "#{pane_title}\t#{pane_dead}\t#{pane_current_command}\t#{pane_current_path}\t"
+    "#{pane_width}\t#{pane_height}\t#{pane_in_mode}\t#{synchronize-panes}"
+)
+TMUX_META_FMT = (
+    "#{cursor_x}\t#{cursor_y}\t#{cursor_flag}\t#{pane_width}\t#{pane_height}\t"
+    "#{pane_in_mode}\t#{synchronize-panes}\t#{pane_dead}\t#{pane_current_command}"
+)
+
+
+def _infer_tmux_agent(cmd, title):
+    blob = ("%s %s" % (cmd or "", title or "")).lower()
+    for app in ("claude", "codex", "antigravity", "agy", "gemini", "cursor", "opencode"):
+        if app in blob:
+            return app
+    return ""
+
+
+def tmux_snapshot():
+    rc, out, _ = tmux("list-panes", "-a", "-F", TMUX_LIST_FMT, timeout=6)
+    if rc != 0 or not out.strip():
+        return None
+    workspaces = {}
+    screens = {}
+    panes = {}
+    tabs = {}
+    terminals = []
+    for raw_line in out.splitlines():
+        parts = raw_line.split("\t")
+        if len(parts) < 13:
+            continue
+        (sess_id, sess_name, win_id, win_name, pane_id, pane_title, pane_dead,
+         cmd, cwd, width, height, in_mode, sync_panes) = parts[:13]
+        if not pane_id:
+            continue
+        workspaces[sess_id] = {"id": sess_id, "name": sess_name or sess_id}
+        scr_id = "tscr_%s" % sess_id
+        screens[scr_id] = {"id": scr_id, "workspace_id": sess_id}
+        wp_id = "twp_%s" % win_id
+        panes[wp_id] = {"id": wp_id, "screen_id": scr_id}
+        if win_id not in tabs:
+            tabs[win_id] = {"id": win_id, "pane_id": wp_id, "name": win_name or win_id, "content_id": pane_id}
+        agent = _infer_tmux_agent(cmd, pane_title)
+        terminals.append({
+            "id": pane_id,
+            "tab_id": win_id,
+            "lifecycle": "exited" if pane_dead == "1" else "running",
+            "cwd": cwd,
+            "title": pane_title or win_name or pane_id,
+            "cmd": cmd,
+            "cols": int(width) if width.isdigit() else 0,
+            "rows": int(height) if height.isdigit() else 0,
+            "in_mode": in_mode == "1",
+            "sync_panes": sync_panes == "1",
+            "extra": {"agent": agent} if agent else {},
+        })
+    if not terminals:
+        return None
+    snap = {
+        "agents": [],
+        "workspaces": list(workspaces.values()),
+        "screens": list(screens.values()),
+        "panes": list(panes.values()),
+        "tabs": list(tabs.values()),
+        "terminals": terminals,
+    }
+    return Topology(snap, backend="tmux", server_id=tmux_socket_id())
+
+
+def tmux_read_screen(pane_id):
+    rc_m, out_m, _ = tmux("display-message", "-p", "-t", pane_id, TMUX_META_FMT, timeout=5)
+    if rc_m != 0:
+        return None
+    parts = out_m.rstrip("\r\n").split("\t")
+    if len(parts) < 9:
+        return None
+    cx, cy, cflag, width, height, in_mode, sync_panes, dead, cmd = parts[:9]
+    rc_c, out_c, _ = tmux("capture-pane", "-p", "-t", pane_id, timeout=5)
+    if rc_c != 0:
+        return None
+    return {
+        "text": out_c,
+        "cursor_col": int(cx) if cx.isdigit() else None,
+        "cursor_row": int(cy) if cy.isdigit() else None,
+        "cursor_visible": cflag != "0",
+        "cols": int(width) if width.isdigit() else 0,
+        "rows": int(height) if height.isdigit() else 0,
+        "in_mode": in_mode == "1",
+        "sync_panes": sync_panes == "1",
+        "dead": dead == "1",
+        "cmd": cmd,
+    }
+
+
+def snapshot_for_backend(backend, existing=None):
+    if backend == "inbox":
+        return None
+    if existing is not None and getattr(existing, "backend", "cmux") == backend:
+        return existing
+    if backend == "tmux":
+        return tmux_snapshot()
+    return snapshot()
 
 
 # ---------- Lease Logic ----------
 
 def scope_label(lease):
     scope = lease["scope"]
-    labels = {"tab": "tab", "workspace": "workspace", "agy_session": "agy-session", "claude_session": "claude-session"}
+    labels = {
+        "tab": "tab", "workspace": "workspace", "pane": "pane",
+        "agy_session": "agy-session", "claude_session": "claude-session",
+    }
     return "%s '%s'" % (labels.get(scope["kind"], scope["kind"]), scope.get("name") or scope["id"][:12])
 
 
-def supervisor_key(selector):
+def supervisor_key(selector, backend="cmux"):
+    if backend == "inbox":
+        if selector:
+            return selector if selector.startswith("inbox:") else "inbox:" + selector
+        return "inbox:default"
+    if backend == "tmux":
+        pane = selector or (os.environ.get("TMUX_PANE") or "").strip()
+        if not pane:
+            sys.exit("cannot identify current tmux supervisor pane; run inside tmux or pass --supervisor %<id>")
+        return pane
     term = selector or os.environ.get("CMUX_TUI_TERMINAL_ID")
     if term:
         return term
@@ -1028,8 +1270,19 @@ def supervisor_key(selector):
     return "conv:" + sid
 
 
-def supervisor_bound(topo, sup):
+def supervisor_bound(topo, sup, backend="cmux"):
     key = sup["terminal"]
+    if backend == "inbox" or key.startswith("inbox:"):
+        return True
+    if topo is None:
+        return False
+    if backend == "tmux" or getattr(topo, "backend", "cmux") == "tmux":
+        if key not in topo.terms:
+            return False
+        saved_srv = sup.get("tmux_server") or ""
+        if saved_srv and topo.server_id and saved_srv != topo.server_id:
+            return False
+        return topo.terms[key].get("lifecycle") == "running"
     if not key.startswith("conv:"):
         return bool(topo.tabs.get(sup.get("tab")))
     binding = topo.conversation_binding(sup.get("tab"))
@@ -1041,11 +1294,14 @@ def supervisor_terminals(reg):
 
 
 def supervisor_tabs(reg):
-    return {x["supervisor"].get("tab") for x in reg["leases"] if x["supervisor"].get("tab")}
+    return {x["supervisor"].get("tab") for x in reg["leases"]
+            if x["supervisor"].get("tab") and lease_backend(x) == "cmux"}
 
 
 def in_scope(lease, info):
     scope = lease["scope"]
+    if scope["kind"] == "pane":
+        return info.get("id") == scope["id"]
     if scope["kind"] == "tab":
         return info.get("tab_id") == scope["id"]
     if scope["kind"] == "workspace":
@@ -1059,15 +1315,25 @@ def in_scope(lease, info):
 
 def scope_closed(reg, lease, topo):
     """Return True if all non-supervisor targets in scope have closed."""
+    backend = lease_backend(lease)
     scope = lease["scope"]
-    if scope["kind"] in ("agy_session", "claude_session"):
+    if backend == "inbox" or scope["kind"] in ("agy_session", "claude_session"):
+        return False
+    if topo is None:
         return False
     sups = supervisor_terminals(reg)
     sup_tabs = supervisor_tabs(reg)
+    if scope["kind"] == "pane":
+        t = topo.terms.get(scope["id"])
+        return not t or t.get("lifecycle") != "running"
     if scope["kind"] == "tab":
         tab = topo.tabs.get(scope["id"])
         if not tab:
             return True
+        if getattr(topo, "backend", "cmux") == "tmux":
+            panes = [tid for tid in topo.tab_terms.get(scope["id"], [])
+                     if tid not in sups and topo.terms.get(tid, {}).get("lifecycle") == "running"]
+            return not panes
         if tab.get("content_id") in topo.terms:
             return False
         return topo.conversation_binding(scope["id"]) is None
@@ -1075,7 +1341,12 @@ def scope_closed(reg, lease, topo):
         return True
     for term_id in topo.terms:
         info = topo.info(term_id)
-        if info and info["ws_id"] == scope["id"] and term_id not in sups and topo.is_agent(term_id):
+        if not info or info["ws_id"] != scope["id"] or term_id in sups:
+            continue
+        if getattr(topo, "backend", "cmux") == "tmux":
+            if info.get("lifecycle") == "running":
+                return False
+        elif topo.is_agent(term_id):
             return False
     for tab_id in topo.tabs:
         if tab_id in sup_tabs:
@@ -1091,8 +1362,12 @@ def deregister(reg, lease, reason, topo=None):
     if lease in reg["leases"]:
         reg["leases"].remove(lease)
     surface = None
-    if (topo is not None and not lease["supervisor"]["terminal"].startswith("conv:")
-            and topo.tabs.get(lease["supervisor"].get("tab"))):
+    backend = lease_backend(lease)
+    if backend == "cmux":
+        if (topo is not None and not lease["supervisor"]["terminal"].startswith("conv:")
+                and topo.tabs.get(lease["supervisor"].get("tab"))):
+            surface = lease["supervisor"]["terminal"]
+    elif backend == "inbox":
         surface = lease["supervisor"]["terminal"]
     pending = lease.get("queue") or []
     detail = reason
@@ -1116,18 +1391,23 @@ def tick(reg, topo, now):
     deregistration up to 600s while supervisor is still alive so the final alert is not lost.
     """
     notices = []
+    topo_cache = {}
+    if topo is not None:
+        topo_cache[getattr(topo, "backend", "cmux")] = topo
     for lease in list(reg["leases"]):
+        backend = lease_backend(lease)
+        ltopo = topo_cache.get(backend)
         idle = now - lease.get("last_activity", now)
         if idle >= lease.get("ttl", DEFAULT_TTL):
-            notices.append(deregister(reg, lease, "inactive for %s (expired)" % human(idle), topo))
-        elif topo is not None and not supervisor_bound(topo, lease["supervisor"]):
-            notices.append(deregister(reg, lease, "supervisor tab closed or rebound", topo))
-        elif topo is not None and scope_closed(reg, lease, topo):
+            notices.append(deregister(reg, lease, "inactive for %s (expired)" % human(idle), ltopo))
+        elif backend != "inbox" and ltopo is not None and not supervisor_bound(ltopo, lease["supervisor"], backend):
+            notices.append(deregister(reg, lease, "supervisor tab closed or rebound", ltopo))
+        elif backend != "inbox" and ltopo is not None and scope_closed(reg, lease, ltopo):
             if lease.get("queue"):
                 since = lease.setdefault("closing_since", now)
                 if now - since < 600:
                     continue
-            notices.append(deregister(reg, lease, "all targets in scope closed", topo))
+            notices.append(deregister(reg, lease, "all targets in scope closed", ltopo))
         else:
             lease.pop("closing_since", None)
     return notices
@@ -1464,10 +1744,27 @@ def scope_targets(reg, lease, topo):
     sups = supervisor_terminals(reg)
     sup_tabs = supervisor_tabs(reg)
     targets = []
+    if scope["kind"] == "pane":
+        tid = scope["id"]
+        if tid in topo.terms and tid not in sups:
+            info = topo.info(tid)
+            if info:
+                info["kind"] = "terminal"
+                targets.append(info)
+        return targets
     if scope["kind"] == "tab":
         tab = topo.tabs.get(scope["id"])
         if not tab or tab["id"] in sup_tabs:
             return []
+        if getattr(topo, "backend", "cmux") == "tmux":
+            for tid in topo.tab_terms.get(scope["id"], []):
+                if tid in sups:
+                    continue
+                info = topo.info(tid)
+                if info:
+                    info["kind"] = "terminal"
+                    targets.append(info)
+            return targets
         cid = tab.get("content_id")
         if cid in topo.terms and cid not in sups:
             info = topo.info(cid)
@@ -1482,8 +1779,9 @@ def scope_targets(reg, lease, topo):
     if scope["kind"] == "workspace":
         if scope["id"] not in topo.workspaces:
             return []
+        is_tmux = getattr(topo, "backend", "cmux") == "tmux"
         for term_id in topo.terms:
-            if term_id in sups or not topo.is_agent(term_id):
+            if term_id in sups or (not is_tmux and not topo.is_agent(term_id)):
                 continue
             info = topo.info(term_id)
             if info and info["ws_id"] == scope["id"] and info.get("tab_id") not in sup_tabs:
@@ -1574,6 +1872,25 @@ def observe_target(topo, target, now):
     term = topo.terms.get(tid) if topo else None
     if not term or term.get("lifecycle") != "running":
         return {"status": "error", "reason": "terminal exited", "reason_key": "exited", "digest": "", "long_grace": False}
+    if getattr(topo, "backend", "cmux") == "tmux":
+        screen = tmux_read_screen(tid)
+        if not isinstance(screen, dict):
+            return {"status": "unknown", "reason": "", "reason_key": "unknown", "digest": "", "long_grace": False}
+        if screen.get("dead"):
+            return {"status": "error", "reason": "tmux pane exited", "reason_key": "exited", "digest": "", "long_grace": False}
+        cls = classify_terminal_screen(screen)
+        if cls["screen_error"]:
+            return {"status": "error", "reason": cls["screen_error"], "reason_key": "disconnect",
+                    "digest": cls["digest"], "stream_rev": "", "input_at": 0, "long_grace": False}
+        if not cls["active_spinner"] and cls["prompt_idle"]:
+            return {"status": "idle", "reason": "idle prompt", "reason_key": "term_idle",
+                    "idle_marker": "", "screen_size": "%dx%d" % (screen.get("cols") or 0, screen.get("rows") or 0),
+                    "digest": cls["digest"], "stream_rev": "", "input_at": 0, "long_grace": False}
+        if cls["active_spinner"]:
+            return {"status": "working", "reason": "working", "reason_key": "working",
+                    "digest": cls["digest"], "stream_rev": "", "input_at": 0, "long_grace": cls["long_grace"]}
+        return {"status": "unknown", "reason": "", "reason_key": "unknown",
+                "digest": cls["digest"], "stream_rev": "", "input_at": 0, "long_grace": False}
     ps = program_agent_state(topo, tid)
     ps_state = ps[0] if ps else None
     ag_states = [str(a.get("state") or a.get("status") or "").lower()
@@ -1853,11 +2170,29 @@ def conversation_state(sid):
     return "idle", status
 
 
-def supervisor_state(topo, sup):
-    """Determine if supervisor is idle, busy, or gone (tab presence checked first)."""
+def supervisor_state(topo, sup, backend="cmux"):
+    """Determine if supervisor is idle, busy, or gone (tab/pane presence checked first)."""
     term_id = sup["terminal"]
-    if not supervisor_bound(topo, sup):
-        return "gone", "supervisor tab closed or rebound"
+    if backend == "inbox" or term_id.startswith("inbox:"):
+        return "idle", "inbox"
+    if not supervisor_bound(topo, sup, backend):
+        return "gone", "supervisor tab or pane closed or rebound"
+    if backend == "tmux" or getattr(topo, "backend", "cmux") == "tmux":
+        screen = tmux_read_screen(term_id)
+        if not isinstance(screen, dict):
+            return "busy", "cannot read tmux pane"
+        if screen.get("dead"):
+            return "gone", "supervisor tmux pane exited"
+        if screen.get("in_mode"):
+            return "busy", "tmux copy-mode active"
+        if screen.get("sync_panes"):
+            return "busy", "tmux synchronize-panes enabled"
+        cls = classify_terminal_screen(screen)
+        if cls["active_spinner"]:
+            return "busy", "working"
+        if cls["prompt_idle"]:
+            return "idle", "prompt"
+        return "busy", "not at idle prompt"
     if term_id.startswith("conv:"):
         return conversation_state(term_id[5:])
     info = topo.info(term_id)
@@ -1909,6 +2244,39 @@ def claude_ide_badge_col(line):
     return display_width(line[:end + 2])
 
 
+def prompt_cursor_from_screen(screen):
+    """Return cursor column iff screen dict shows an empty prompt with no draft or modal."""
+    if not isinstance(screen, dict) or not screen.get("cursor_visible"):
+        return None
+    if screen.get("in_mode") or screen.get("sync_panes") or screen.get("dead"):
+        return None
+    rows = str(screen.get("text", "")).split("\n")
+    row, col = screen.get("cursor_row"), screen.get("cursor_col")
+    if not isinstance(row, int) or not isinstance(col, int) or not 0 <= row < len(rows):
+        return None
+    line = rows[row]
+    if not line or line[0] not in PROMPT_MARKS:
+        return None
+    expected_col = 2
+    if line[0] == "❯":
+        badge_col = claude_ide_badge_col(line)
+        if badge_col is not None:
+            expected_col = badge_col
+    if col != expected_col:
+        return None
+    if line[0] == "›":
+        return col if re.search(r"[A-Za-z0-9]", line[1:]) else None
+    rest = line[expected_col:].strip()
+    if rest and not PLACEHOLDER_RE.match(rest):
+        return None
+    for below in rows[row + 1:]:
+        text = below.strip()
+        if not text:
+            continue
+        return col if set(text) <= SEPARATORS else None
+    return col
+
+
 def prompt_cursor(term_id):
     """Return cursor column iff terminal screen shows an empty prompt with no draft or modal."""
     rc, out, _ = cmux("--json", "terminal", term_id, "screen", "read", "--details")
@@ -1950,7 +2318,21 @@ def input_empty(term_id):
     return prompt_cursor(term_id) == start_col
 
 
-def request_attention(sup, pending):
+def tmux_input_empty(pane_id):
+    """Conservatively verify tmux supervisor pane is at a stable empty prompt (zero keystrokes)."""
+    s1 = tmux_read_screen(pane_id)
+    col1 = prompt_cursor_from_screen(s1)
+    if col1 is None:
+        return False
+    time.sleep(0.08)
+    s2 = tmux_read_screen(pane_id)
+    col2 = prompt_cursor_from_screen(s2)
+    return col2 == col1 and (s1.get("text") == s2.get("text"))
+
+
+def request_attention(sup, pending, backend="cmux"):
+    if backend != "cmux":
+        return
     if not sup.get("tab"):
         return
     reason = clean_name("Watchdog pending: %d target(s) finished" % pending, 60)
@@ -1976,20 +2358,56 @@ def merged_queue(leases):
 def deliver_batch(leases, topo, wait=False, notify_attention=True):
     """Deliver merged wake message outside the registry lock when supervisor is idle & draft-free."""
     sup = leases[0]["supervisor"]
+    backend = lease_backend(leases[0])
+    ltopo = snapshot_for_backend(backend, existing=topo)
     queue = merged_queue(leases)
-    state, detail = supervisor_state(topo, sup)
+    text = wake_text(queue)
+
+    if backend == "inbox" or sup["terminal"].startswith("inbox:"):
+        rec = {
+            "at": time.time(),
+            "supervisor": sup["terminal"],
+            "leases": [l["id"] for l in leases],
+            "text": text,
+            "items": queue,
+        }
+        if not append_inbox_event(sup["terminal"], rec):
+            return {lease["id"]: ("queued", "failed to write inbox event") for lease in leases}
+        title = "监军唤醒" if lang_mode() == "zh" else "Watchdog wake"
+        os_notify(title, text)
+        log("queued inbox wake for %s: merged %d lease(s), %d target(s), %s" % (
+            sup["terminal"], len(leases), len(queue), text))
+        return {lease["id"]: ("sent", text) for lease in leases}
+
+    state, detail = supervisor_state(ltopo, sup, backend)
     if wait:
         deadline = time.time() + 4.0
         while state == "busy" and time.time() < deadline:
             time.sleep(0.3)
-            state, detail = supervisor_state(topo, sup)
+            state, detail = supervisor_state(ltopo, sup, backend)
     if state == "gone":
         return {lease["id"]: ("gone", detail) for lease in leases}
     if state != "idle":
         if notify_attention:
-            request_attention(sup, len(queue))
+            request_attention(sup, len(queue), backend)
         return {lease["id"]: ("queued", "supervisor %s (%s)" % (state, detail)) for lease in leases}
-    text = wake_text(queue)
+
+    if backend == "tmux":
+        if not tmux_input_empty(sup["terminal"]):
+            return {lease["id"]: ("queued", "tmux supervisor input has draft or cannot be verified empty") for lease in leases}
+        rc_t, _, err_t = tmux("send-keys", "-t", sup["terminal"], "-l", "--", text)
+        if rc_t != 0:
+            return {lease["id"]: ("queued", "tmux send-keys text failed rc=%s %s" % (rc_t, clean_name(err_t, 120))) for lease in leases}
+        rc_e, _, err_e = tmux("send-keys", "-t", sup["terminal"], "Enter")
+        if rc_e != 0:
+            # Text already landed in pane; do NOT re-queue to avoid duplicating pasted prompts.
+            log("tmux Enter failed after text landed on %s (rc=%s %s); marked sent to avoid duplicate paste" % (
+                sup["terminal"], rc_e, clean_name(err_e, 120)))
+            return {lease["id"]: ("sent", text) for lease in leases}
+        log("woke tmux supervisor %s: merged %d lease(s), %d target(s), %s" % (
+            clean_name(sup.get("tab_name")) or sup["terminal"], len(leases), len(queue), text))
+        return {lease["id"]: ("sent", text) for lease in leases}
+
     if sup["terminal"].startswith("conv:"):
         sid = sup["terminal"][5:]
         rc, out, _ = cmux("--json", "agent", "send", "local/" + sid, "--no-wait", "--no-steer",
@@ -1999,16 +2417,16 @@ def deliver_batch(leases, topo, wait=False, notify_attention=True):
                 and receipt.get("sessionId") == sid and receipt.get("target") in (sid, "local/" + sid)):
             return {lease["id"]: ("sent", text) for lease in leases}
         if notify_attention:
-            request_attention(sup, len(queue))
+            request_attention(sup, len(queue), backend)
         return {lease["id"]: ("queued", "conversation delivery receipt not confirmed") for lease in leases}
     if not input_empty(sup["terminal"]):
         if notify_attention:
-            request_attention(sup, len(queue))
+            request_attention(sup, len(queue), backend)
         return {lease["id"]: ("queued", "supervisor input has draft or cannot be verified empty") for lease in leases}
     rc, _, err = cmux("terminal", sup["terminal"], "send", "--text", text, "--wait", "none")
     if rc != 0:
         if notify_attention:
-            request_attention(sup, len(queue))
+            request_attention(sup, len(queue), backend)
         return {lease["id"]: ("queued", "terminal send failed rc=%s %s" % (rc, clean_name(err, 120))) for lease in leases}
     log("woke supervisor %s: merged %d lease(s), %d target(s), %s" % (
         clean_name(sup.get("tab_name")) or sup["terminal"][:12], len(leases), len(queue), text))
@@ -2098,115 +2516,151 @@ def cmd_worker(args):
     initial = read_registry()
     if not initial["leases"]:
         return
-    topo = snapshot()
-    if topo is None:
-        log("worker: failed to read cmux snapshot, exiting")
+    active_backends = {lease_backend(x) for x in initial["leases"]}
+    tmux_pane = getattr(args, "tmux_pane", None)
+    tmux_srv = getattr(args, "tmux_server", None) or ""
+    cmux_topo = snapshot() if "cmux" in active_backends else None
+    tmux_topo = tmux_snapshot() if ("tmux" in active_backends or tmux_pane) else None
+    if tmux_topo is not None and tmux_srv and not tmux_topo.server_id:
+        tmux_topo.server_id = tmux_srv
+    if cmux_topo is None and tmux_topo is None and "inbox" not in active_backends:
+        log("worker: no active backend topology available, exiting")
         return
-    term = None
+
+    candidates = []
     agent_session = getattr(args, "agent_session", None)
     agy_session = getattr(args, "agy_session", None)
     claude_session = getattr(args, "claude_session", None)
     session_name = getattr(args, "session_name", "") or ""
+
     if args.terminal:
-        term, how = args.terminal, "env"
-        me = topo.info(term)
-    elif agent_session:
-        me, how = topo.resolve_conversation(agent_session, fallback_name=session_name)
-        if not me:
-            log("conversation hook %s: %s, skipped" % (agent_session[:8], how))
-            return
-    elif agy_session:
-        sid = agy_session.strip().lower()
-        if not is_uuid(sid):
-            return
-        how = "antigravity session id"
-        me = {
-            "id": "agy:%s" % sid,
-            "kind": "agy_session",
-            "session_id": sid,
-            "tab_id": None,
-            "tab_name": agy_session_title(sid),
-            "ws_id": None,
-            "ws_name": "",
-        }
-    elif claude_session:
-        sid = claude_session.strip().lower()
-        if not is_uuid(sid):
-            return
-        how = "claude session id"
-        me = {
-            "id": "claude:%s" % sid,
-            "kind": "claude_session",
-            "session_id": sid,
-            "tab_id": None,
-            "tab_name": claude_session_title(sid),
-            "ws_id": None,
-            "ws_name": "",
-        }
-    else:
-        me, conv_how = topo.resolve_conversation(args.codex_session)
+        if cmux_topo is not None:
+            me = cmux_topo.info(args.terminal)
+            if me:
+                candidates.append(("cmux", args.terminal, me, "env", cmux_topo))
+    if tmux_pane:
+        if tmux_topo is not None:
+            if not tmux_srv or not tmux_topo.server_id or tmux_topo.server_id == tmux_srv:
+                me = tmux_topo.info(tmux_pane)
+                if me:
+                    candidates.append(("tmux", tmux_pane, me, "tmux env", tmux_topo))
+    if agent_session and cmux_topo is not None:
+        me, how = cmux_topo.resolve_conversation(agent_session, fallback_name=session_name)
         if me:
-            how = conv_how
+            candidates.append(("cmux", me["id"], me, how, cmux_topo))
+        else:
+            log("conversation hook %s: %s, skipped" % (agent_session[:8], how))
+    if agy_session:
+        sid = agy_session.strip().lower()
+        if is_uuid(sid):
+            me = {
+                "id": "agy:%s" % sid,
+                "kind": "agy_session",
+                "session_id": sid,
+                "tab_id": None,
+                "tab_name": agy_session_title(sid),
+                "ws_id": None,
+                "ws_name": "",
+            }
+            candidates.append((None, None, me, "antigravity session id", cmux_topo or tmux_topo))
+    if claude_session:
+        sid = claude_session.strip().lower()
+        if is_uuid(sid):
+            me = {
+                "id": "claude:%s" % sid,
+                "kind": "claude_session",
+                "session_id": sid,
+                "tab_id": None,
+                "tab_name": claude_session_title(sid),
+                "ws_id": None,
+                "ws_name": "",
+            }
+            candidates.append((None, None, me, "claude session id", cmux_topo or tmux_topo))
+    if not candidates and getattr(args, "codex_session", None) and cmux_topo is not None:
+        me, conv_how = cmux_topo.resolve_conversation(args.codex_session)
+        if me:
+            candidates.append(("cmux", me["id"], me, conv_how, cmux_topo))
         elif conv_how == "ambiguous strong evidence, skipped":
             log("codex hook %s: %s" % (args.codex_session[:8], conv_how))
             return
         else:
-            term, how = topo.resolve_codex(args.codex_session, args.cwd, time.time())
+            term, how = cmux_topo.resolve_codex(args.codex_session, args.cwd, time.time())
             if term:
-                me = topo.info(term)
+                me = cmux_topo.info(term)
+                if me:
+                    candidates.append(("cmux", term, me, how, cmux_topo))
             else:
                 log("codex hook %s: %s, skipped" % (args.codex_session[:8], how))
                 return
-    if me and me.get("kind") == "conversation":
-        term = me["id"]
-    obs = {}
-    if me and me["id"] not in supervisor_terminals(initial) and any(
-            in_scope(lease, me) for lease in initial["leases"]):
-        if me["id"] in topo.terms:
-            tm = topo.terms[me["id"]]
-            output = (tm.get("extra") or {}).get("last_output") or {}
-            obs["stream_rev"] = str(tm.get("stream_revision") or output.get("at_ms") or "")
-        else:
-            obs = observe_target(topo, me, time.time())
-    cur_rev = obs.get("stream_rev", "")
-    cur_dig = obs.get("digest", "") if obs.get("status") == "idle" else ""
-    now = time.time()
 
+    if not candidates:
+        return
+
+    topo_by_backend = {"cmux": cmux_topo, "tmux": tmux_topo, "inbox": None}
+    obs_by_key = {}
+    for b_hint, term, me, _how, btopo in candidates:
+        if me and me["id"] not in supervisor_terminals(initial) and any(
+                in_scope(lease, me) and (b_hint is None or lease_backend(lease) == b_hint)
+                for lease in initial["leases"]):
+            obs = {}
+            if btopo is not None and me["id"] in btopo.terms:
+                tm = btopo.terms[me["id"]]
+                output = (tm.get("extra") or {}).get("last_output") or {}
+                obs["stream_rev"] = str(tm.get("stream_revision") or output.get("at_ms") or "")
+            else:
+                obs = observe_target(btopo, me, time.time())
+            obs_by_key[(b_hint, me["id"])] = obs
+
+    now = time.time()
     # Phase 1: short registry lock only; no external IPC inside lock.
-    batches = {}
+    batches_by_backend = {}
+    wait_terms = set()
     notices = []
     with registry(write=True) as reg:
-        notices += tick(reg, topo, now)
+        for bname in active_backends:
+            notices += tick(reg, topo_by_backend.get(bname), now)
         sups = supervisor_terminals(reg)
         sup_tabs = supervisor_tabs(reg)
         for lease in list(reg["leases"]):
-            if term and lease["supervisor"]["terminal"] == term:
-                if lease["queue"]:
-                    log("lease %s: supervisor turn ended, flushing %d queued item(s)" % (lease["id"], len(lease["queue"])))
-                    batches.setdefault(term, []).append(copy.deepcopy(lease))
-            elif (me and (not term or term not in sups)
-                  and (not me.get("tab_id") or me.get("tab_id") not in sup_tabs)
-                  and in_scope(lease, me)):
-                event_info = me
-                if lease["scope"]["kind"] in ("agy_session", "claude_session") and lease["scope"].get("name"):
-                    event_info = dict(me, tab_name=lease["scope"]["name"])
-                if obs.get("status") == "error":
-                    event = apply_target_observation(lease, event_info, obs, now)
-                    lease["targets"][me["id"]]["last_hook_at"] = now
-                    if event and enqueue(reg, lease, event_info, now, *event):
-                        batches.setdefault(lease["supervisor"]["terminal"], []).append(copy.deepcopy(lease))
+            lb = lease_backend(lease)
+            for b_hint, term, me, how, _btopo in candidates:
+                if b_hint is not None and b_hint != lb:
                     continue
-                if not record_hook_arrival(lease, event_info["id"], now, current_rev=cur_rev, current_digest=cur_dig):
-                    log("lease %s: late hook for %s suppressed (already woken by fallback probe)" % (
-                        lease["id"], clean_name(event_info["tab_name"]) or event_info["id"][:12]))
-                    continue
-                if enqueue(reg, lease, event_info, now):
-                    log("lease %s: target %s finished turn (%s)" % (
-                        lease["id"], clean_name(event_info["tab_name"]) or event_info["id"][:12], how))
-                    batches.setdefault(lease["supervisor"]["terminal"], []).append(copy.deepcopy(lease))
+                if term and lease["supervisor"]["terminal"] == term:
+                    if lease["queue"]:
+                        log("lease %s: supervisor turn ended, flushing %d queued item(s)" % (lease["id"], len(lease["queue"])))
+                        batches_by_backend.setdefault(lb, {}).setdefault(term, []).append(copy.deepcopy(lease))
+                        wait_terms.add(term)
+                    break
+                if (me and (not term or term not in sups)
+                        and (lb != "cmux" or not me.get("tab_id") or me.get("tab_id") not in sup_tabs)
+                        and in_scope(lease, me)):
+                    obs = obs_by_key.get((b_hint, me["id"]), {})
+                    cur_rev = obs.get("stream_rev", "")
+                    cur_dig = obs.get("digest", "") if obs.get("status") == "idle" else ""
+                    event_info = me
+                    if lease["scope"]["kind"] in ("agy_session", "claude_session") and lease["scope"].get("name"):
+                        event_info = dict(me, tab_name=lease["scope"]["name"])
+                    if obs.get("status") == "error":
+                        event = apply_target_observation(lease, event_info, obs, now)
+                        lease["targets"][me["id"]]["last_hook_at"] = now
+                        if event and enqueue(reg, lease, event_info, now, *event):
+                            batches_by_backend.setdefault(lb, {}).setdefault(lease["supervisor"]["terminal"], []).append(copy.deepcopy(lease))
+                        break
+                    if not record_hook_arrival(lease, event_info["id"], now, current_rev=cur_rev, current_digest=cur_dig):
+                        log("lease %s: late hook for %s suppressed (already woken by fallback probe)" % (
+                            lease["id"], clean_name(event_info["tab_name"]) or event_info["id"][:12]))
+                        break
+                    if enqueue(reg, lease, event_info, now):
+                        log("lease %s: target %s finished turn (%s)" % (
+                            lease["id"], clean_name(event_info["tab_name"]) or event_info["id"][:12], how))
+                        batches_by_backend.setdefault(lb, {}).setdefault(lease["supervisor"]["terminal"], []).append(copy.deepcopy(lease))
+                    break
 
     # Phase 2 & 3: shared per-supervisor delivery lock & sequence write-back.
-    notices += flush_supervisor_batches(batches, topo, wait_term=term, notify_attention=True)
+    for lb, batches in batches_by_backend.items():
+        wterm = next(iter(wait_terms), None) if len(wait_terms) == 1 else None
+        notices += flush_supervisor_batches(batches, topo_by_backend.get(lb), wait_term=wterm, notify_attention=True)
     send_notices(notices)
 
 
@@ -2254,29 +2708,70 @@ def ensure_timer(lease_id):
     return True
 
 
+def detect_add_backend(args):
+    requested = (getattr(args, "backend", None) or "auto").lower()
+    if requested in VALID_BACKENDS:
+        return requested
+    sup = getattr(args, "supervisor", None) or ""
+    if sup.startswith("inbox:"):
+        return "inbox"
+    if getattr(args, "pane", None) or sup.startswith("%"):
+        return "tmux"
+    if sup.startswith(("term_", "conv:")) or os.environ.get("CMUX_TUI_TERMINAL_ID") or current_session():
+        return "cmux"
+    if (os.environ.get("TMUX_PANE") or "").strip():
+        return "tmux"
+    if getattr(args, "agy_session", None) or getattr(args, "claude_session", None):
+        if snapshot() is not None:
+            return "cmux"
+        if tmux_snapshot() is not None:
+            return "tmux"
+        return "inbox"
+    return "cmux"
+
+
 def cmd_add(args):
-    term = supervisor_key(args.supervisor)
-    topo = snapshot()
-    if topo is None:
-        sys.exit("cannot read cmux snapshot; unable to register lease")
-    if term.startswith("conv:"):
-        me, how = topo.resolve_conversation(term[5:])
-        if not me or not is_uuid(me["session_id"]):
-            sys.exit("cannot verify supervisor conversation: %s" % how)
-        term = me["id"]
-    else:
-        me = topo.info(term)
-        if not me:
-            sys.exit("supervisor terminal %s not found in cmux snapshot" % term)
+    backend = detect_add_backend(args)
     chosen = [(k, v) for k, v in (
+        ("pane", getattr(args, "pane", None)),
         ("tab", args.tab),
         ("workspace", args.workspace),
         ("agy_session", getattr(args, "agy_session", None)),
         ("claude_session", getattr(args, "claude_session", None)),
     ) if v]
     if len(chosen) != 1:
-        sys.exit("specify exactly one target: --tab <tab>, --workspace <workspace>, --agy-session <uuid>, or --claude-session <uuid>")
+        sys.exit("specify exactly one target: --pane <id>, --tab <tab>, --workspace <workspace>, --agy-session <uuid>, or --claude-session <uuid>")
     kind, selector = chosen[0]
+    if backend == "inbox" and kind not in ("agy_session", "claude_session"):
+        sys.exit("inbox backend requires --claude-session <uuid> or --agy-session <uuid> (use cmux or tmux for --pane/--tab/--workspace)")
+    if backend == "cmux" and kind == "pane":
+        sys.exit("--pane is supported on the tmux backend (pass --backend tmux or run inside tmux)")
+
+    term = supervisor_key(args.supervisor, backend=backend)
+    topo = None
+    if backend == "inbox":
+        me = {"id": term, "tab_id": None, "tab_name": term, "ws_id": None, "ws_name": ""}
+    elif backend == "tmux":
+        topo = tmux_snapshot()
+        if topo is None:
+            sys.exit("cannot read tmux panes; start tmux or pass --backend inbox for external session UUIDs")
+        me = topo.info(term)
+        if not me:
+            sys.exit("supervisor tmux pane %s not found in tmux session" % term)
+    else:
+        topo = snapshot()
+        if topo is None:
+            sys.exit("cannot read cmux snapshot; unable to register lease (or use --backend tmux / --backend inbox)")
+        if term.startswith("conv:"):
+            me, how = topo.resolve_conversation(term[5:])
+            if not me or not is_uuid(me["session_id"]):
+                sys.exit("cannot verify supervisor conversation: %s" % how)
+            term = me["id"]
+        else:
+            me = topo.info(term)
+            if not me:
+                sys.exit("supervisor terminal %s not found in cmux snapshot" % term)
+
     hint = None
     if kind == "agy_session":
         sid = selector.strip().lower()
@@ -2299,8 +2794,14 @@ def cmd_add(args):
             if hits:
                 sys.exit("%s name is ambiguous; use id instead: %s" % (kind, ", ".join(x["id"] for x in hits)))
             sys.exit("%s not found: %s" % (kind, selector))
-        if kind == "tab" and hit["id"] == me["tab_id"]:
+        if kind == "pane" and hit["id"] == term:
+            sys.exit("target pane is the supervisor's own pane")
+        if kind == "tab" and backend == "cmux" and hit["id"] == me["tab_id"]:
             sys.exit("target tab is the supervisor's own tab")
+        if kind == "tab" and backend == "tmux":
+            other_panes = [p for p in topo.tab_terms.get(hit["id"], []) if p != term]
+            if not other_panes:
+                sys.exit("target tmux window contains only the supervisor's own pane")
     now = time.time()
     ttl = args.ttl if args.ttl and args.ttl > 0 else DEFAULT_TTL
     probe = args.probe if getattr(args, "probe", None) and args.probe > 0 else DEFAULT_PROBE
@@ -2308,7 +2809,7 @@ def cmd_add(args):
     with registry(write=True) as reg:
         lease = next((x for x in reg["leases"]
                       if x["supervisor"]["terminal"] == term and x["scope"]["kind"] == kind
-                      and x["scope"]["id"] == hit["id"]), None)
+                      and x["scope"]["id"] == hit["id"] and lease_backend(x) == backend), None)
         renewed = lease is not None
         if renewed:
             lease["last_activity"] = now
@@ -2322,15 +2823,19 @@ def cmd_add(args):
         else:
             lease = {
                 "id": uuid.uuid4().hex[:12],
+                "backend": backend,
                 "scope": {"kind": kind, "id": hit["id"], "name": clean_name(hit.get("name"))},
                 "created_at": now, "last_activity": now, "ttl": ttl, "probe": probe, "stall": stall,
                 "queue": [], "last_event": {}, "seq": 0, "targets": {},
             }
             reg["leases"].append(lease)
-        lease["supervisor"] = {
+        sup_rec = {
             "terminal": term, "tab": me["tab_id"], "tab_name": clean_name(me["tab_name"]),
             "workspace": me["ws_id"], "workspace_name": clean_name(me["ws_name"]),
         }
+        if backend == "tmux" and topo is not None and topo.server_id:
+            sup_rec["tmux_server"] = topo.server_id
+        lease["supervisor"] = sup_rec
         reg_snap = copy.deepcopy(reg)
         lease_snap = copy.deepcopy(lease)
     # Capture initial per-target baseline outside the registry lock (preserves existing target state on renew).
@@ -2356,19 +2861,28 @@ def cmd_add(args):
                     clean_name(t.get("tab_name") or t["id"][:12]), obs.get("reason", "error"))
                 break
     if renewed:
-        print("renewed lease %s: scope %s, expires in %s" % (lease["id"], scope_label(lease), human(ttl)))
+        print("renewed lease %s [%s]: scope %s, expires in %s" % (lease["id"], backend, scope_label(lease), human(ttl)))
         if hint:
             print(hint)
         return
-    log("registered lease %s: scope %s, supervisor %s" % (lease["id"], scope_label(lease), clean_name(me["tab_name"]) or term[:12]))
-    print("registered lease %s: scope %s, supervisor '%s', expires after %s idle" % (
-        lease["id"], scope_label(lease), clean_name(me["tab_name"]) or term[:12], human(ttl)))
+    log("registered lease %s [%s]: scope %s, supervisor %s" % (lease["id"], backend, scope_label(lease), clean_name(me["tab_name"]) or term[:12]))
+    print("registered lease %s [%s]: scope %s, supervisor '%s', expires after %s idle" % (
+        lease["id"], backend, scope_label(lease), clean_name(me["tab_name"]) or term[:12], human(ttl)))
     if hint:
         print(hint)
 
 
 def cmd_stop(args):
-    term = None if args.all or args.id else supervisor_key(args.supervisor)
+    term = None
+    if not (args.all or args.id):
+        if args.supervisor:
+            term = args.supervisor
+        elif os.environ.get("CMUX_TUI_TERMINAL_ID") or current_session():
+            term = supervisor_key(None, backend="cmux")
+        elif (os.environ.get("TMUX_PANE") or "").strip():
+            term = supervisor_key(None, backend="tmux")
+        else:
+            term = "inbox:default"
     if term and term.startswith("conv:") and term not in supervisor_terminals(read_registry()):
         topo = snapshot()
         if topo is not None:
@@ -2388,10 +2902,24 @@ def cmd_stop(args):
         print("no matching leases to deregister")
 
 
+def _active_backend_topos(reg):
+    backends = {lease_backend(x) for x in reg.get("leases", [])}
+    out = {}
+    if "cmux" in backends:
+        out["cmux"] = snapshot()
+    if "tmux" in backends:
+        out["tmux"] = tmux_snapshot()
+    return out
+
+
 def cmd_list(args):
-    topo = snapshot()
+    topos = _active_backend_topos(read_registry())
+    notices = []
     with registry(write=True) as reg:
-        notices = tick(reg, topo, time.time())
+        for bname, btopo in topos.items():
+            notices += tick(reg, btopo, time.time())
+        if not topos:
+            notices += tick(reg, None, time.time())
         leases = reg["leases"]
     send_notices(notices)
     if args.json:
@@ -2400,8 +2928,8 @@ def cmd_list(args):
     now = time.time()
     for lease in leases:
         sup = lease["supervisor"]
-        print("lease %s  scope %s  supervisor '%s'  queued %d  expires in %s" % (
-            lease["id"], scope_label(lease), sup.get("tab_name") or sup["terminal"][:12],
+        print("lease %s [%s]  scope %s  supervisor '%s'  queued %d  expires in %s" % (
+            lease["id"], lease_backend(lease), scope_label(lease), sup.get("tab_name") or sup["terminal"][:12],
             len(lease["queue"]), human(lease.get("last_activity", now) + lease.get("ttl", DEFAULT_TTL) - now)))
         for item in lease["queue"]:
             print("    queued: %s (%s, %dx)" % (item["name"], clock(item["at"]), item.get("count", 1)))
@@ -2414,13 +2942,67 @@ def cmd_list(args):
 
 
 def cmd_tick(_args):
-    topo = snapshot()
+    topos = _active_backend_topos(read_registry())
+    notices = []
     with registry(write=True) as reg:
         before = len(reg["leases"])
-        notices = tick(reg, topo, time.time())
+        for bname, btopo in topos.items():
+            notices += tick(reg, btopo, time.time())
+        if not topos:
+            notices += tick(reg, None, time.time())
         after = len(reg["leases"])
     send_notices(notices)
     print("checked %d lease(s), deregistered %d, remaining %d" % (before, before - after, after))
+
+
+def cmd_wait(args):
+    """Block until a wake event arrives for a lease/supervisor (for plain-terminal inbox mode)."""
+    timeout = args.timeout if args.timeout and args.timeout > 0 else 0
+    deadline = (time.time() + timeout) if timeout else None
+    sup_filter = args.supervisor
+    if sup_filter and not sup_filter.startswith(("inbox:", "term_", "conv:", "%")):
+        sup_filter = "inbox:" + sup_filter
+    while True:
+        reg = read_registry()
+        leases = [x for x in reg["leases"]
+                  if (not args.id or x["id"] == args.id)
+                  and (not sup_filter or x["supervisor"]["terminal"] == sup_filter)]
+        if not leases:
+            sys.exit("no matching active lease found")
+        for lease in leases:
+            sup_term = lease["supervisor"]["terminal"]
+            acked_at = lease.get("inbox_acked_at") or 0
+            events = [e for e in read_inbox_events(sup_term)
+                      if lease["id"] in (e.get("leases") or []) and (e.get("at") or 0) > acked_at]
+            if events:
+                latest = events[-1]
+                if getattr(args, "ack", False):
+                    with registry(write=True) as wreg:
+                        cur = next((x for x in wreg["leases"] if x["id"] == lease["id"]), None)
+                        if cur is not None:
+                            cur["inbox_acked_at"] = latest.get("at") or time.time()
+                if args.json:
+                    print(json.dumps(latest, ensure_ascii=False, indent=2))
+                else:
+                    print(latest.get("text") or "")
+                return
+        if deadline is not None and time.time() >= deadline:
+            sys.exit(2)
+        time.sleep(0.5)
+
+
+def cmd_ack(args):
+    """Mark pending inbox wake events acknowledged for a lease."""
+    now = time.time()
+    acked = []
+    with registry(write=True) as reg:
+        for lease in reg["leases"]:
+            if args.all or lease["id"] == args.id:
+                lease["inbox_acked_at"] = now
+                acked.append(lease["id"])
+    if not acked:
+        sys.exit("no matching active lease to ack")
+    print("acked %d lease(s): %s" % (len(acked), ", ".join(acked)))
 
 
 def probe_lease_once(lease_id, topo, now):
@@ -2462,7 +3044,7 @@ def probe_lease_once(lease_id, topo, now):
                     log("lease %s: probe detected %s on %s (%s)" % (
                         cur["id"], kind, clean_name(t.get("tab_name")) or t["id"][:12], reason))
         # Detect previously armed targets that vanished from a live snapshot (e.g. crashed/exited).
-        if topo is not None and cur["scope"]["kind"] in ("tab", "workspace"):
+        if topo is not None and cur["scope"]["kind"] in ("pane", "tab", "workspace"):
             for tid, st in list(cur_targets.items()):
                 if tid in live_ids or not st.get("armed"):
                     continue
@@ -2475,9 +3057,10 @@ def probe_lease_once(lease_id, topo, now):
                                fingerprint=fp, renew_ttl=False):
                         enqueued_any = True
                         log("lease %s: armed target %s vanished while active" % (cur["id"], tid[:12]))
-        if topo is not None and enqueued_any:
+        can_deliver = (topo is not None or lease_backend(cur) == "inbox")
+        if can_deliver and enqueued_any:
             new_batches.setdefault(cur["supervisor"]["terminal"], []).append(copy.deepcopy(cur))
-        elif topo is not None and cur.get("queue"):
+        elif can_deliver and cur.get("queue"):
             retry_batches.setdefault(cur["supervisor"]["terminal"], []).append(copy.deepcopy(cur))
         else:
             notices += tick(reg, topo, now)
@@ -2513,7 +3096,7 @@ def cmd_timer(args):
         if lease is None:
             return
         if remaining <= 0 or now >= next_probe:
-            topo = snapshot()
+            topo = snapshot_for_backend(lease_backend(lease))
             alive = probe_lease_once(args.id, topo, time.time())
             next_probe = time.time() + probe_interval
             if not alive:
@@ -2962,7 +3545,17 @@ def cmux_capability_status():
     snap = jload(out) if rc == 0 else None
     if isinstance(snap, dict) and "terminals" in snap and "tabs" in snap:
         return "ok (session current snapshot supported)"
-    return "unavailable or incompatible (manual re-invoke mode; automatic wakeup requires cmux 2.0+ with 'session current snapshot')"
+    return "unavailable (optional; needed only for cmux backend)"
+
+
+def tmux_capability_status():
+    rc, out, _ = tmux("-V", timeout=3)
+    if rc != 0:
+        return "not installed (optional; install tmux for cross-terminal pane wakeup on macOS/Linux)"
+    ver = out.strip() or "tmux"
+    if tmux_snapshot() is not None:
+        return "ok (%s, active server detected)" % ver
+    return "installed (%s, no active tmux server running)" % ver
 
 
 def cmd_doctor(args):
@@ -2978,6 +3571,8 @@ def cmd_doctor(args):
         print("%-22s %-12s %s" % (status, spec["name"], spec["event"]))
     print("script   %s (%s)" % ("ok" if SELF.exists() else "missing", SELF))
     print("cmux     %s" % cmux_capability_status())
+    print("tmux     %s" % tmux_capability_status())
+    print("inbox    ok (plain-terminal fallback for --claude-session / --agy-session + 'wait'/'ack')")
     print("registry %s (%d active lease(s))" % (REG, len(read_registry()["leases"])))
     sys.exit(0 if ok else 1)
 
@@ -3016,6 +3611,8 @@ def main():
 
     worker = sub.add_parser("worker")
     worker.add_argument("--terminal")
+    worker.add_argument("--tmux-pane")
+    worker.add_argument("--tmux-server")
     worker.add_argument("--agent-session")
     worker.add_argument("--agy-session")
     worker.add_argument("--claude-session")
@@ -3024,12 +3621,15 @@ def main():
     worker.add_argument("--cwd")
 
     add = sub.add_parser("add", help="Register or renew a supervision lease")
-    add.add_argument("--tab", help="Target cmux tab name or id")
-    add.add_argument("--workspace", help="Target cmux workspace name or id")
+    add.add_argument("--backend", choices=("auto", "cmux", "tmux", "inbox"), default="auto",
+                     help="Transport backend: auto (default), cmux, tmux, or inbox (plain terminal)")
+    add.add_argument("--pane", help="Target tmux pane id (e.g. %%3) or pane title")
+    add.add_argument("--tab", help="Target cmux tab or tmux window name/id")
+    add.add_argument("--workspace", help="Target cmux workspace or tmux session name/id")
     add.add_argument("--agy-session", help="External Antigravity session 36-char UUID")
-    add.add_argument("--claude-session", help="External Claude Code session 36-char UUID (e.g. Antigravity IDE / VS Code)")
+    add.add_argument("--claude-session", help="External Claude Code session 36-char UUID (e.g. Antigravity IDE / VS Code / Terminal)")
     add.add_argument("--name", help="Display name override (with --agy-session or --claude-session)")
-    add.add_argument("--supervisor", help="Supervisor term_... or conv:<uuid> (auto-detected by default)")
+    add.add_argument("--supervisor", help="Supervisor id: cmux term_.../conv:..., tmux %%<id>, or inbox:<name>")
     add.add_argument("--ttl", type=int, help="Inactivity expiry seconds (default: 14400 = 4h)")
     add.add_argument("--probe", type=int, help="Local health probe interval seconds (default: 120 = 2m)")
     add.add_argument("--stall", type=int, help="No-progress stall threshold seconds (default: 1800 = 30m)")
@@ -3041,6 +3641,17 @@ def main():
 
     listing = sub.add_parser("list", help="List leases and pending wake queues")
     listing.add_argument("--json", action="store_true", help="Output JSON")
+
+    wait_p = sub.add_parser("wait", help="Block until an inbox wake event arrives (plain terminal mode)")
+    wait_p.add_argument("--id", help="Specific lease id")
+    wait_p.add_argument("--supervisor", help="Supervisor inbox id (e.g. inbox:default)")
+    wait_p.add_argument("--timeout", type=int, help="Max seconds to wait (exit 2 on timeout)")
+    wait_p.add_argument("--ack", action="store_true", help="Acknowledge the event once received")
+    wait_p.add_argument("--json", action="store_true", help="Output structured JSON event")
+
+    ack_p = sub.add_parser("ack", help="Acknowledge pending inbox wake events")
+    ack_p.add_argument("--id", help="Specific lease id")
+    ack_p.add_argument("--all", action="store_true", help="Acknowledge all leases")
 
     sub.add_parser("tick", help="Run expiry and scope-close checks")
 
@@ -3072,6 +3683,10 @@ def main():
         cmd_stop(args)
     elif args.cmd == "list":
         cmd_list(args)
+    elif args.cmd == "wait":
+        cmd_wait(args)
+    elif args.cmd == "ack":
+        cmd_ack(args)
     elif args.cmd == "tick":
         cmd_tick(args)
     elif args.cmd == "timer":

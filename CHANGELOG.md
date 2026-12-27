@@ -2,6 +2,14 @@
 
 All notable changes to `agent-watchdog` are documented here.
 
+## [0.3.0] - 2026-12-27
+
+### Added
+- **Universal `tmux` backend (`--backend tmux`, `--pane <id>`, `--tab <window>`, `--workspace <session>`):** brings hook-driven cross-terminal wakeups and local read-only screen probing (`tmux capture-pane` + `display-message`) to any macOS or Linux terminal (Terminal.app, iTerm2, Ghostty, WezTerm, VS Code terminal, SSH). Includes conservative draft/copy-mode/`synchronize-panes`/spinner refusal, tmux server identity binding, multi-pane window support, and partial-Enter duplicate prevention.
+- **Plain-terminal `inbox` backend (`--backend inbox` + `agent-watchdog wait` / `ack`):** decouples external `--claude-session` and `--agy-session` supervision from requiring `cmux` or `tmux`. Writes structured wake events to `~/.local/state/agent-watchdog/inbox/`, triggers optional native OS notifications (`osascript` / `notify-send`), and lets any terminal or agent block-wait via `agent-watchdog wait --id <lease> --ack`.
+- **Multi-backend `doctor` & `list`:** `agent-watchdog doctor` now reports `cmux`, `tmux`, and `inbox` availability independently without failing when optional multiplexers are absent; `list` shows each lease's active backend (`[cmux]`, `[tmux]`, `[inbox]`).
+- **7 new multi-terminal regression test suites** (43 isolated tests total, zero live `cmux`/`tmux`/OS-notification side effects).
+
 ## [0.2.2] - 2026-12-25
 
 ### Changed

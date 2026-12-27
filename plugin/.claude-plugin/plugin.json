@@ -1,6 +1,6 @@
 {
   "name": "agent-watchdog",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Lease-based cross-agent supervision protocol and CLI skill (read-only verification, two-tier rejection discipline, zero shell polling).",
   "author": { "name": "LittlePeter52012" },
   "license": "Apache-2.0",
@@ -12,6 +12,7 @@
     "watchdog",
     "hooks",
     "cmux",
+    "tmux",
     "claude-code",
     "codex",
     "antigravity",

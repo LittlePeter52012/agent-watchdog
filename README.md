@@ -58,7 +58,7 @@ Making that two-AI review loop reliable in practice usually breaks in three plac
 |---|---|
 | **Scoped leases** | Watch a single `cmux` tab (`--tab`), an entire workspace (`--workspace`), an external Antigravity session (`--agy-session <uuid>`), or an external Claude Code session in Antigravity IDE / VS Code (`--claude-session <uuid>`) |
 | **Hook-first + liveness fallback** | Sub-second turn-completion hooks paired with a local read-only per-lease timer probe (`--probe 120`, `--stall 1800`, 90m grace for `Compacting`/`xhigh`) that catches transport disconnects (`stream disconnected`, `API Error: fetch failed`), missed hooks, and stalls — zero extra daemons, zero target keystrokes |
-| **Terminal & conversation supervisors** | Supports both terminal supervisors and native `cmux` conversation tabs (`session-idle-facts-v1` + `agent send`) |
+| **Multi-terminal backends** | Works across **`cmux 2.0+`** (terminal & native conversation tabs), universal **`tmux`** (any macOS/Linux terminal: Terminal.app, iTerm2, Ghostty, WezTerm, VS Code terminal, SSH), and **plain terminals (`inbox` + `wait`/`ack`)** without any multiplexer |
 | **Draft-safe delivery** | Verifies cursor + prompt + separator/placeholder before sending keystrokes (supports Claude Code IDE `[⧉ ...]` badges, multiline drafts, and attachment drafts) |
 | **3-phase locking** | Short registry lock + per-supervisor delivery lock + sequence-numbered queue subtraction — concurrent wakes merge cleanly and mid-flight events are never dropped |
 | **Multi-tool presets** | Built-in adapters for **Claude Code**, **Codex**, **Antigravity**, **Gemini CLI**, **Cursor**, and **OpenCode** with `--dry-run`, automatic backup, and clean `uninstall` |
@@ -68,14 +68,13 @@ Making that two-AI review loop reliable in practice usually breaks in three plac
 
 **Requirements:** macOS or Linux, Bash, Git, and Python 3.9+ (stdlib only — `/usr/bin/python3` on macOS works out of the box).
 
-**Automatic wakeup requirement (`cmux` capability contract):** Automatic turn-completion wakeup requires a **`cmux 2.0+` (`cmux-tui`)** build that exposes `cmux --json session current snapshot` (returning `workspaces`, `tabs`, `terminals`, `agents`), `cmux --json terminal <id> screen read --details`, `terminal send`, and `CMUX_TUI_TERMINAL_ID` (plus `session-idle-facts-v1` and `agent send` for conversation tabs). Verify your `cmux` build first:
+**Multi-terminal transport backends (`--backend auto|cmux|tmux|inbox`):**
 
-```bash
-cmux --json session current snapshot
-```
-
-> [!IMPORTANT]
-> Different or older `cmux` builds (for example `v0.65.x`, where `cmux session` only exposes `move`/`restore`) do **not** implement `session current snapshot`, so `agent-watchdog add` will exit with `cannot read cmux snapshot`. In those environments — or without `cmux` — use the **portable Skill and rule presets** in explicit manual re-invoke mode (still zero polling loops).
+| Backend | Works in | What you get |
+|---|---|---|
+| **`tmux`** | Any macOS/Linux terminal (Terminal.app, iTerm2, Ghostty, WezTerm, VS Code, SSH) | Auto-detected via `$TMUX_PANE`; supports `--pane`, `--tab` (window), `--workspace` (session), read-only `capture-pane` probing, conservative draft/copy-mode/`synchronize-panes` guard, and `send-keys` wakeup |
+| **`cmux`** | `cmux 2.0+` (`cmux-tui` with `session current snapshot`) | Full terminal & native conversation tab supervision, `End`-key draft verification, and `cmux attention` |
+| **`inbox`** | Any plain terminal (zero multiplexer required) | Works with `--claude-session <uuid>` / `--agy-session <uuid>`, writes wake cues to `$STATE/inbox/` + optional OS notification, and pairs with `agent-watchdog wait --ack` |
 
 ### 1. Install the CLI
 
@@ -104,16 +103,23 @@ agent-watchdog doctor
 
 ### 3. Register a supervision lease
 
-Run inside your supervisor tab (terminal or `cmux` conversation):
+Run inside your supervisor terminal (`tmux` pane, `cmux` tab/conversation, or any plain terminal):
 
 ```bash
+# In tmux (any macOS/Linux terminal — auto-detects $TMUX_PANE)
+agent-watchdog add --pane "%1"
+agent-watchdog add --tab "worker-window"        # watches all non-supervisor panes in the window
+
+# In cmux 2.0+
 agent-watchdog add --tab "feature-worker"
-# or watch an entire workspace
 agent-watchdog add --workspace "release-prep"
-# or watch an external Antigravity App / IDE session
+
+# In any plain terminal (zero multiplexer required — inbox + wait/ack)
+agent-watchdog add --backend inbox --claude-session "11112222-3333-4444-5555-666677778888" --name "ide-fix"
+agent-watchdog wait --ack                       # blocks until turn end / disconnect / stall
+
+# External Antigravity App / IDE session (works with cmux, tmux, or inbox)
 agent-watchdog add --agy-session "12345678-1234-1234-1234-123456789abc" --name "release-check"
-# or watch an external Claude Code session (e.g. inside Antigravity IDE / VS Code)
-agent-watchdog add --claude-session "11112222-3333-4444-5555-666677778888" --name "ide-fix"
 ```
 
 Check status or stop anytime:
@@ -127,7 +133,7 @@ agent-watchdog stop
 
 A temporary cmux workspace also exercised disconnects, queued delivery, late hooks and consecutive turns with simulated terminal output and transcript fixtures. Live model connections were left intact.
 
-All six adapters in this public `v0.2.2` package are verified by **36 isolated unit/regression tests** (temporary `HOME`, mocked `cmux`, Python 3.9 & 3.12+, including paths with spaces, sibling-hook preservation, disconnect/missed-hook/stall probing, and external `--claude-session` / `--agy-session` state machines). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
+All six adapters and three transport backends (`cmux`, `tmux`, `inbox`) in this public `v0.3.0` package are verified by **43 isolated unit/regression tests** (temporary `HOME`, isolated mocked `cmux`/`tmux`, Python 3.9 & 3.12+, including paths with spaces, sibling-hook preservation, multi-pane `tmux` routing & draft/copy-mode guards, plain-terminal `inbox` `wait`/`ack`, disconnect/missed-hook/stall probing, and external `--claude-session` / `--agy-session` state machines). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
 
 | Tool | Adapter ID | Config target | Hook event | Public `v0.2.2` verification & boundary |
 |---|---|---|---|---|

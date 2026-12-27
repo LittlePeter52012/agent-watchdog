@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "watchdog" / "agent_watchdog.py"
 BIN = REPO_ROOT / "bin" / "agent-watchdog"
 LOCKED_CMUX = "/nonexistent/agent-watchdog-test-cmux"
+LOCKED_TMUX = "/nonexistent/agent-watchdog-test-tmux"
 
 
 def isolated_env(home, extra=None):
@@ -33,6 +34,8 @@ def isolated_env(home, extra=None):
     env["HOME"] = str(home)
     env["AGENT_WATCHDOG_STATE_DIR"] = str(Path(home) / ".local/state/agent-watchdog")
     env["CMUX_TUI_CLI"] = LOCKED_CMUX
+    env["AGENT_WATCHDOG_TMUX_CLI"] = LOCKED_TMUX
+    env["AGENT_WATCHDOG_NO_OS_NOTIFY"] = "1"
     if extra:
         env.update(extra)
     return env
@@ -55,11 +58,13 @@ def load_mod(home, extra_env=None):
     saved = os.environ.copy()
     try:
         for k in list(os.environ):
-            if k.startswith(("CMUX_", "ACPMUX_", "ANTIGRAVITY_", "AGENT_WATCHDOG_")):
+            if k.startswith(("CMUX_", "ACPMUX_", "ANTIGRAVITY_", "AGENT_WATCHDOG_", "TMUX")):
                 os.environ.pop(k, None)
         os.environ["HOME"] = str(home)
         os.environ["AGENT_WATCHDOG_STATE_DIR"] = str(Path(home) / ".local/state/agent-watchdog")
         os.environ["CMUX_TUI_CLI"] = LOCKED_CMUX
+        os.environ["AGENT_WATCHDOG_TMUX_CLI"] = LOCKED_TMUX
+        os.environ["AGENT_WATCHDOG_NO_OS_NOTIFY"] = "1"
         if extra_env:
             os.environ.update(extra_env)
         spec = importlib.util.spec_from_file_location("aw_mod_%d" % time.time_ns(), str(SCRIPT))
@@ -1500,6 +1505,202 @@ class TestLivenessProbeAndExternalSessions(unittest.TestCase):
                 mod.apply_target_observation(l_ok, target, {"status": "working", "digest": "w0", "input_at": now - 90}, now - 30, baseline_only=True)
                 mod.record_hook_arrival(l_ok, "term_a", now, current_rev="10", current_digest="")
                 self.assertIsNone(mod.apply_target_observation(l_ok, target, obs_p, now + 120))
+
+
+class TestMultiTerminalBackends(unittest.TestCase):
+    def _sample_tmux_list(self):
+        return "\n".join([
+            "$1\tdev\t@1\tsup\t%0\treviewer\t0\tcodex\t/tmp/repo\t120\t36\t0\t0",
+            "$1\tdev\t@2\twork\t%1\tworker-a\t0\tclaude\t/tmp/repo\t120\t36\t0\t0",
+            "$1\tdev\t@2\twork\t%2\tworker-b\t0\tnode\t/tmp/repo\t120\t36\t0\t0",
+        ]) + "\n"
+
+    def test_01_legacy_cmux_lease_defaults_to_cmux_backend(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            legacy = {
+                "id": "leg123456789",
+                "scope": {"kind": "tab", "id": "tab_a", "name": "worker-a"},
+                "supervisor": {"terminal": "term_sup", "tab": "tab_sup", "tab_name": "sup",
+                               "workspace": "ws_1", "workspace_name": "work"},
+                "queue": [],
+            }
+            self.assertTrue(mod.valid_lease(legacy))
+            self.assertEqual(mod.lease_backend(legacy), "cmux")
+
+    def test_02_tmux_multi_pane_topology_scopes_and_server_isolation(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td, {"TMUX": "/tmp/tmux-501/default,4242,0", "TMUX_PANE": "%0"}) as mod:
+            with mock.patch.object(mod, "tmux", return_value=(0, self._sample_tmux_list(), "")):
+                topo = mod.tmux_snapshot()
+            self.assertIsNotNone(topo)
+            self.assertEqual(topo.backend, "tmux")
+            self.assertEqual(topo.server_id, "/tmp/tmux-501/default:4242")
+            self.assertEqual(sorted(topo.tab_terms["@2"]), ["%1", "%2"])
+
+            reg = {"version": 1, "leases": [{
+                "id": "t1", "backend": "tmux",
+                "scope": {"kind": "tab", "id": "@2", "name": "work"},
+                "supervisor": {"terminal": "%0", "tab": "@1", "tab_name": "reviewer",
+                               "workspace": "$1", "workspace_name": "dev",
+                               "tmux_server": "/tmp/tmux-501/default:4242"},
+                "queue": [],
+            }]}
+            targets = mod.scope_targets(reg, reg["leases"][0], topo)
+            self.assertEqual(sorted(t["id"] for t in targets), ["%1", "%2"])
+            self.assertTrue(mod.supervisor_bound(topo, reg["leases"][0]["supervisor"], "tmux"))
+
+            # Cross-server mismatch must reject supervisor identity
+            wrong_srv_sup = dict(reg["leases"][0]["supervisor"], tmux_server="/tmp/tmux-501/other:9999")
+            self.assertFalse(mod.supervisor_bound(topo, wrong_srv_sup, "tmux"))
+
+            # Single pane scope targets only that pane
+            pane_lease = dict(reg["leases"][0], scope={"kind": "pane", "id": "%1", "name": "worker-a"})
+            self.assertEqual([t["id"] for t in mod.scope_targets(reg, pane_lease, topo)], ["%1"])
+
+    def test_03_hook_routes_tmux_pane_and_external_claude_uuid(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            state_dir = home / ".local/state/agent-watchdog"
+            state_dir.mkdir(parents=True)
+            sid = "11112222-3333-4444-5555-666677778888"
+            (state_dir / "leases.json").write_text(json.dumps({
+                "version": 1,
+                "leases": [{
+                    "id": "t2", "backend": "tmux",
+                    "scope": {"kind": "pane", "id": "%1", "name": "worker-a"},
+                    "supervisor": {"terminal": "%0", "tab": "@1"},
+                    "queue": [],
+                }],
+            }))
+            with load_mod(td, {"TMUX_PANE": "%1", "TMUX": "/tmp/tmux-501/default,4242,0"}) as mod:
+                spawned = []
+                payload = json.dumps({
+                    "session_id": sid,
+                    "transcript_path": "/tmp/.claude/projects/p/%s.jsonl" % sid,
+                    "hook_event_name": "Stop",
+                }).encode()
+                with mock.patch.object(mod, "read_stdin", return_value=payload), \
+                        mock.patch.object(mod, "hook_spawn", side_effect=spawned.append):
+                    mod.hook()
+                self.assertEqual(len(spawned), 1)
+                self.assertIn("--tmux-pane", spawned[0])
+                self.assertIn("%1", spawned[0])
+                self.assertIn("--tmux-server", spawned[0])
+                self.assertIn("--claude-session", spawned[0])
+                self.assertIn(sid, spawned[0])
+
+    def test_04_tmux_draft_copy_mode_sync_panes_and_busy_refuse_delivery(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td, {"TMUX": "/tmp/tmux-501/default,4242,0"}) as mod:
+            with mock.patch.object(mod, "tmux", return_value=(0, self._sample_tmux_list(), "")):
+                topo = mod.tmux_snapshot()
+            lease = {
+                "id": "t3", "backend": "tmux",
+                "scope": {"kind": "pane", "id": "%1", "name": "worker-a"},
+                "supervisor": {"terminal": "%0", "tab": "@1", "tab_name": "reviewer",
+                               "tmux_server": "/tmp/tmux-501/default:4242"},
+                "queue": [{"terminal": "%1", "name": "worker-a", "at": time.time(), "count": 1, "kind": "turn_end"}],
+            }
+            cases = [
+                ("copy-mode", {"text": "❯ ", "cursor_col": 2, "cursor_row": 0, "cursor_visible": True, "in_mode": True, "sync_panes": False, "dead": False}),
+                ("sync-panes", {"text": "❯ ", "cursor_col": 2, "cursor_row": 0, "cursor_visible": True, "in_mode": False, "sync_panes": True, "dead": False}),
+                ("active-spinner", {"text": "⠋ Working (5s)\n❯ ", "cursor_col": 2, "cursor_row": 1, "cursor_visible": True, "in_mode": False, "sync_panes": False, "dead": False}),
+                ("typed-draft", {"text": "❯ half typed draft", "cursor_col": 18, "cursor_row": 0, "cursor_visible": True, "in_mode": False, "sync_panes": False, "dead": False}),
+            ]
+            for label, screen in cases:
+                with self.subTest(case=label):
+                    sent_calls = []
+                    with mock.patch.object(mod, "tmux_read_screen", return_value=screen), \
+                            mock.patch.object(mod, "tmux", side_effect=lambda *a, **kw: sent_calls.append(a) or (0, "", "")):
+                        res = mod.deliver_batch([lease], topo, wait=False, notify_attention=False)
+                    self.assertEqual(res["t3"][0], "queued")
+                    self.assertEqual(sent_calls, [])
+
+    def test_05_tmux_delivery_happy_path_and_partial_enter_failure(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td, {"TMUX": "/tmp/tmux-501/default,4242,0"}) as mod:
+            with mock.patch.object(mod, "tmux", return_value=(0, self._sample_tmux_list(), "")):
+                topo = mod.tmux_snapshot()
+            lease = {
+                "id": "t4", "backend": "tmux",
+                "scope": {"kind": "pane", "id": "%1", "name": "worker-a"},
+                "supervisor": {"terminal": "%0", "tab": "@1", "tab_name": "reviewer",
+                               "tmux_server": "/tmp/tmux-501/default:4242"},
+                "queue": [{"terminal": "%1", "name": "worker-a", "at": time.time(), "count": 1, "kind": "turn_end"}],
+            }
+            idle_screen = {"text": "Done.\n❯ \n────────", "cursor_col": 2, "cursor_row": 1,
+                           "cursor_visible": True, "in_mode": False, "sync_panes": False, "dead": False}
+
+            # Happy path: literal text + Enter
+            calls = []
+            with mock.patch.object(mod, "tmux_read_screen", return_value=idle_screen), \
+                    mock.patch.object(mod, "tmux", side_effect=lambda *a, **kw: calls.append(a) or (0, "", "")):
+                res = mod.deliver_batch([lease], topo, wait=False, notify_attention=False)
+            self.assertEqual(res["t4"][0], "sent")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][:4], ("send-keys", "-t", "%0", "-l"))
+            self.assertEqual(calls[1], ("send-keys", "-t", "%0", "Enter"))
+
+            # Text send fails -> queued for safe retry
+            with mock.patch.object(mod, "tmux_read_screen", return_value=idle_screen), \
+                    mock.patch.object(mod, "tmux", return_value=(1, "", "pane busy")):
+                res_fail = mod.deliver_batch([lease], topo, wait=False, notify_attention=False)
+            self.assertEqual(res_fail["t4"][0], "queued")
+
+            # Text succeeds, Enter fails -> marked sent to avoid duplicate prompt paste
+            seq = iter([(0, "", ""), (1, "", "transient enter error")])
+            with mock.patch.object(mod, "tmux_read_screen", return_value=idle_screen), \
+                    mock.patch.object(mod, "tmux", side_effect=lambda *a, **kw: next(seq)):
+                res_partial = mod.deliver_batch([lease], topo, wait=False, notify_attention=False)
+            self.assertEqual(res_partial["t4"][0], "sent")
+
+    def test_06_inbox_backend_end_to_end_add_worker_wait_ack_and_ttl(self):
+        sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        with tempfile.TemporaryDirectory() as td:
+            # Register inbox lease with no cmux and no tmux installed
+            r_add = run_cli(td, "add", "--backend", "inbox", "--claude-session", sid, "--name", "plain-claude", "--ttl", "300")
+            self.assertEqual(r_add.returncode, 0, r_add.stdout + r_add.stderr)
+            self.assertIn("[inbox]", r_add.stdout)
+
+            r_list = run_cli(td, "list", "--json")
+            leases = json.loads(r_list.stdout)
+            self.assertEqual(len(leases), 1)
+            lid = leases[0]["id"]
+            self.assertEqual(leases[0]["backend"], "inbox")
+
+            # Simulate worker wake from Claude Stop hook (no cmux/tmux required)
+            r_worker = run_cli(td, "worker", "--claude-session", sid)
+            self.assertEqual(r_worker.returncode, 0, r_worker.stdout + r_worker.stderr)
+
+            # Wait returns the inbox event immediately and acknowledges it
+            r_wait = run_cli(td, "wait", "--id", lid, "--timeout", "3", "--ack", "--json")
+            self.assertEqual(r_wait.returncode, 0, r_wait.stdout + r_wait.stderr)
+            ev = json.loads(r_wait.stdout)
+            self.assertIn("plain-claude", ev["text"])
+            self.assertIn(lid, ev["leases"])
+
+            # Subsequent wait times out cleanly (rc=2) since event was acked
+            r_wait2 = run_cli(td, "wait", "--id", lid, "--timeout", "1")
+            self.assertEqual(r_wait2.returncode, 2)
+
+            # Stop cleans up lease
+            r_stop = run_cli(td, "stop", "--id", lid)
+            self.assertEqual(r_stop.returncode, 0)
+            self.assertEqual(json.loads(run_cli(td, "list", "--json").stdout), [])
+
+    def test_07_doctor_reports_all_backends_and_exit_code_depends_only_on_hooks(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Missing hooks -> exit 1
+            r_missing = run_cli(td, "doctor")
+            self.assertEqual(r_missing.returncode, 1)
+            self.assertIn("cmux", r_missing.stdout)
+            self.assertIn("tmux", r_missing.stdout)
+            self.assertIn("inbox", r_missing.stdout)
+
+            # Installed hooks with neither cmux nor tmux available -> exit 0
+            self.assertEqual(run_cli(td, "install").returncode, 0)
+            r_ok = run_cli(td, "doctor")
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertIn("unavailable (optional", r_ok.stdout)
+            self.assertIn("not installed (optional", r_ok.stdout)
+            self.assertIn("inbox    ok", r_ok.stdout)
 
 
 class TestPublicPrivacyHygiene(unittest.TestCase):
