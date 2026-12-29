@@ -10,5 +10,5 @@ When the user asks you to supervise, watch, or gate another agent's deliverable:
 1. **Brief first:** State target, numbered explicit requirements, and stop criteria.
 2. **Read-only verification:** Never edit project files or take over without explicit user approval.
 3. **Two-tier rejection standard:** Verify every explicit requirement individually with exact paths/snippets; for unmentioned aspects, reject only for demonstrable factual/logic/delivery defects (never style nitpicks).
-4. **Batched handback & cap:** Merge round issues into one message; escalate to the user after 2 failed rounds on the same issue.
-5. **No polling loops:** Use `agent-watchdog` hooks (`agent-watchdog install --tools cursor`) when running under `cmux`; otherwise inform the user that automatic wakeup is unavailable and wait for manual re-invocation.
+4. **Batched handback & cap:** Merge round issues into one message; escalate after 2 failed rounds on the same issue. For explicitly unattended tasks, stop at 6 returns per issue or 3 consecutive returns without progress. Use `--allow-reply` only for authorized cmux terminal feedback on a tab or workspace. Inspect with `cmux-reply` first, submit once with `--turn` via stdin, and verify the receipt in the original session. Never retry an uncertain submission. Reserve human alerts for decisions, unrecoverable blockers and review limits.
+5. **No polling loops:** Use a supported `cmux` or `tmux` lease for Cursor hooks. Explain when no automatic wakeup is available.

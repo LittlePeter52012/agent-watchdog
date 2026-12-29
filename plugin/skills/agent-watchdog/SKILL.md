@@ -58,7 +58,7 @@ polling loops or stealing the user's keyboard input.
      label it for user decision, and complete remaining items.
 4. **Batched handback:** Merge all defects from a round into one concise
    message citing the user requirement, current state/location, and expected
-   state, send it to the worker, and return to standby immediately.
+   state. Use an authorized channel to the original worker, then wait for the next turn.
 5. **No shell polling loops:** Never write temporary monitor scripts or
    background `sleep` loops. Use hook-driven leases across `tmux`, `cmux`, or
    plain-terminal `inbox` (`wait`/`ack`); only fall back to manual
@@ -112,6 +112,27 @@ agent-watchdog list --json
 # Stop supervising when the user says stop / done
 agent-watchdog stop
 ```
+
+## Authorized cmux terminal feedback
+
+Leave leases read-only for watch-only requests. When the user authorizes
+corrections, add `--allow-reply` to a cmux tab or workspace lease created
+from the original supervisor terminal. Inspect the completed turn first.
+
+```bash
+agent-watchdog add --backend cmux --tab "$TAB" --allow-reply
+agent-watchdog cmux-reply --id "$ID" --target "$TERM_ID" --session "$TARGET_UUID"
+agent-watchdog cmux-reply --id "$ID" --target "$TERM_ID" --session "$TARGET_UUID" --turn "$TURN" < "$DRAFT"
+```
+
+The command without `--turn` only inspects. Compare the result to the
+reviewed session and turn before using its token. A draft, background
+work, changed identity or uncertain receipt is a reason to hold the
+message. Confirm the receipt ID against the original session's input,
+never resend an ambiguous review, and verify the next deliverable.
+Feedback grants no new authority. Keep normal wakeups and queues quiet.
+Ask for human attention only for a decision, an unrecoverable blocker
+or the review limit. Renew without the flag to disable feedback.
 
 ## Handling wakeup cues safely
 

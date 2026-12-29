@@ -12,7 +12,7 @@ over or edit project files yourself.
 
 1. **Strict read-only discipline:** Use Bash only for read-only inspection
    (`git status`, `git diff`, test verification) and `agent-watchdog` lease
-   commands (`add`, `list`, `stop`, `doctor`). Never modify project files or stop
+   commands (`add`, `list`, `stop`, `doctor`, `wait`, `ack`, and authorized `cmux-reply`). Never modify project files or stop
    the worker without explicit user approval.
 2. **Lease before inspect:** When supervising a cmux tab, workspace, or external
    Antigravity session, register the lease first (`agent-watchdog add ...`), then
@@ -25,7 +25,8 @@ over or edit project files yourself.
 4. **Single batched handback:** Combine all issues from one round into one clear
    report (user quote, current file/line, expected outcome), then wait for the
    next turn-completion wake. After two failed rounds on the same issue, escalate
-   to the user.
+   to the user. For explicit unattended work, stop at 6 returns per issue or 3 consecutive returns without progress.
+   Use `--allow-reply` only for authorized cmux terminal feedback on a tab or workspace. Inspect with `cmux-reply` first, submit once with `--turn` via stdin, and verify the receipt in the original session. Never retry an uncertain submission. Reserve human alerts for decisions, unrecoverable blockers and review limits.
 5. **No polling loops:** Never create background shell `sleep` loops. Keep a
    compact state block (checklist IDs, rejection counts, last verified commit) at
    the end of each standby turn.

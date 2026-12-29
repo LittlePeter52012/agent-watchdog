@@ -6,6 +6,7 @@ Subcommands:
   hook       Invoked by agent turn-completion hooks; fast-exits when idle/no leases,
              otherwise spawns a one-shot background worker.
   add        Register or renew a supervision lease (--tab, --workspace, or --agy-session).
+  cmux-reply Check or send a one-shot review reply to an authorized local cmux terminal.
   stop       Deregister leases for the current supervisor (or --id / --all).
   list       List active leases and pending queues (runs expiry/scope-close checks first).
   tick       Run expiry and scope-close checks only.
@@ -18,7 +19,6 @@ Subcommands:
 
 State and logs live in ~/.local/state/agent-watchdog/ (override via AGENT_WATCHDOG_STATE_DIR).
 """
-import json
 import os
 import select
 import signal
@@ -295,7 +295,18 @@ def parse_hook_payload(data):
             or bool(data.get("agent_id") or data.get("parent_thread_id") or data.get("is_subagent"))
             or bool(root_conv and data_conv and root_conv != data_conv)):
         out["is_subagent"] = True
-    if "/.codex/sessions/" in transcript:
+    # Cursor can omit its transcript. Its conversation_id alone is not an AGY identity.
+    if (ev == "stop" and data.get("conversation_id") and not data.get("conversationId")
+            and (data.get("cursor_version") or data.get("generation_id")
+                 or data.get("status") in ("completed", "aborted", "error"))):
+        out["harness"] = "cursor"
+        out["session_id"] = data_conv
+        out["turn_id"] = str(data.get("generation_id") or "").strip()
+    elif ev == "AfterAgent":
+        out["harness"] = "gemini"
+        if isinstance(session, str):
+            out["session_id"] = session.strip().lower()
+    elif "/.codex/sessions/" in transcript:
         out["harness"] = "codex"
         if isinstance(session, str) and session.strip():
             out["codex_raw_session"] = session.strip()
@@ -327,18 +338,19 @@ def hook():
     raw_tmux = (os.environ.get("TMUX_PANE") or "").strip()
     raw = read_stdin(first_wait=0.05 if (raw_term or raw_tmux) else 0.2)
     try:
-        data = json.loads(raw.decode("utf-8", "replace"))
-    except Exception:
-        data = None
-    info = parse_hook_payload(data)
-    if info["is_subagent"]:
-        return
-    try:
         with open(REGISTRY_FILE) as fh:
             reg_text = fh.read()
         if '"leases": []' in reg_text:
             return
     except OSError:
+        return
+    import json
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        data = None
+    info = parse_hook_payload(data)
+    if info["is_subagent"]:
         return
 
     term = raw_term
@@ -440,6 +452,9 @@ def hook():
         return
     if args[0] == "--claude-session" and (args[1] not in reg_text or '"claude_session"' not in reg_text):
         return
+    if (info["harness"] == "antigravity" and not data.get("error")
+            and (data.get("fullyIdle") is False or data.get("terminationReason") == "SWARM_WAIT")):
+        args.append("--hook-background")
     hook_spawn(args)
 
 
@@ -458,12 +473,14 @@ if len(sys.argv) > 1 and sys.argv[1] == "hook":
 
 import argparse
 import copy
+import json
 import fcntl
 import hashlib
 import math
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import time
 import unicodedata
@@ -578,6 +595,18 @@ AGY_NETWORK_ERR_RE = re.compile(
     re.IGNORECASE,
 )
 AGY_ERROR_ID_RE = re.compile(r"^\s*error\s+id\s*:\s*\S+", re.IGNORECASE)
+AGY_DONE_BOARD_RE = re.compile(
+    r"^(?:[✓✔☑●•·◦]\s*)?(?:Done\s+board|Swarm(?:\(.+\))?\s+Done\s+·\s+\d+ posts? · alt\+s board(?: · alt\+x dismiss)?)$",
+    re.IGNORECASE,
+)
+CODEX_EMPTY_RE = re.compile(r"Ask Codex (?:to do )?anything(?:\.\.\.|…)?", re.IGNORECASE)
+AGY_ACTIVE_BOARD_RE = re.compile(
+    r"^\s*(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒◴◷◶◵⣾⣽⣻⢿⡿⣟⣯⣷✶✳✢✽✻▶▸▹►•●◦]\s*)?"
+    r"(?:Working|Running|In\s+progress|Active|Pending)\s+(?:board|workers?|tasks?|subagents?)\b"
+    r"|\b\d+\s+(?:active|running)\s+(?:workers?|subagents?|tasks?)\b",
+    re.IGNORECASE,
+)
+CMUX_REPLY_LIMIT = 3500
 PLACEHOLDER_RE = re.compile(
     r'^(?:Ask\s+\w+\s+to\s+do\s+anything|Type\s+a\s+message|Send\s+a\s+message|What\s+would\s+you\s+like|Try\s+")',
     re.IGNORECASE,
@@ -796,20 +825,6 @@ def read_inbox_events(sup_term):
     return out
 
 
-def os_notify(title, body):
-    if os.environ.get("AGENT_WATCHDOG_NO_OS_NOTIFY") == "1":
-        return
-    try:
-        if sys.platform == "darwin" and shutil.which("osascript"):
-            script = 'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run'
-            subprocess.run(["osascript", "-e", script, "--", title, body],
-                           capture_output=True, text=True, timeout=3)
-        elif shutil.which("notify-send"):
-            subprocess.run(["notify-send", title, body], capture_output=True, text=True, timeout=3)
-    except Exception:
-        pass
-
-
 def jload(text):
     try:
         return json.loads(text)
@@ -883,10 +898,28 @@ def valid_target_state(st):
                 "last_status", "idle_marker", "screen_size", "last_hook_turn", "last_hook_rev", "last_hook_digest"):
         if key in st and not isinstance(st[key], str):
             return False
-    if "recent_hook_turns" in st:
-        rt = st["recent_hook_turns"]
+    for key in ("recent_hook_turns", "deferred_hook_turns"):
+        rt = st.get(key, [])
         if not isinstance(rt, list) or len(rt) > 32 or not all(isinstance(x, str) for x in rt):
             return False
+    return True
+
+
+def valid_cmux_reply_record(rec):
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("state") not in ("claimed", "submitted", "ambiguous"):
+        return False
+    if not (isinstance(rec.get("id"), str) and rec["id"]
+            and isinstance(rec.get("turn"), str) and rec["turn"]
+            and isinstance(rec.get("target"), str) and rec["target"]
+            and is_uuid(rec.get("session")) and rec["session"] == rec["session"].lower()
+            and isinstance(rec.get("marker"), str) and rec["marker"]
+            and isinstance(rec.get("last_input_ms"), str) and rec["last_input_ms"].isdigit()
+            and is_num(rec.get("at"))):
+        return False
+    if "detail" in rec and not isinstance(rec["detail"], str):
+        return False
     return True
 
 
@@ -903,8 +936,15 @@ def valid_lease(item):
             and isinstance(sup, dict) and isinstance(sup.get("terminal"), str) and sup["terminal"]
             and isinstance(item.get("queue"), list) and all(valid_queue_item(q) for q in item["queue"])):
         return False
+    if "session" in sup and (not is_uuid(sup["session"]) or sup["session"] != sup["session"].lower()):
+        return False
     if "backend" in item and item["backend"] not in VALID_BACKENDS:
         return False
+    if "allow_reply" in item and not isinstance(item["allow_reply"], bool):
+        return False
+    if "last_cmux_reply" in item and item["last_cmux_reply"] is not None:
+        if not valid_cmux_reply_record(item["last_cmux_reply"]):
+            return False
     if "inbox_acked_seq" in item and not is_int(item["inbox_acked_seq"]):
         return False
     if "timer_script_mtime" in item and not is_num(item["timer_script_mtime"]):
@@ -946,6 +986,9 @@ def read_registry(quarantine=False):
         return keep_corrupt_registry(exc) if quarantine else empty_registry()
     bad = (not isinstance(data, dict)
            or not isinstance(data.get("leases"), list)
+           or not isinstance(data.get("cmux_replies", {}), dict)
+           or not all(valid_cmux_reply_record(v) and k == v["session"]
+                      for k, v in data.get("cmux_replies", {}).items())
            or not all(valid_lease(x) for x in data["leases"]))
     if bad:
         reason = "invalid registry schema or lease entry"
@@ -988,19 +1031,6 @@ def human(seconds):
     if seconds >= 60:
         return "%dm" % (seconds // 60)
     return "%ds" % seconds
-
-
-def notify(title, body, surface=None):
-    args = ["notify", "--title", title, "--body", body]
-    if surface and not str(surface).startswith(("inbox:", "%")):
-        rc, _, _ = cmux(*args, "--surface", surface)
-        if rc == 0:
-            return
-    if not str(surface or "").startswith(("inbox:", "%")):
-        rc, _, _ = cmux(*args)
-        if rc == 0:
-            return
-    os_notify(title, body)
 
 
 def agy_session_title(sid):
@@ -1068,6 +1098,7 @@ def agy_session_state(sid):
         return {
             "status": "working", "reason": "%s type=%s" % (step_str, t or "unknown"),
             "reason_key": "working", "digest": digest, "when": when, "step_str": step_str,
+            "background_active": agy_waiting(last),
             "mtime": st.st_mtime, "long_grace": False,
         }
     return None
@@ -1770,101 +1801,77 @@ def scope_closed(reg, lease, topo):
 
 
 def deregister(reg, lease, reason, topo=None):
-    """Remove lease from registry and return a notification tuple to dispatch outside the lock."""
+    """Remove lease from registry, log the reason, and return the lease ID."""
     if lease in reg["leases"]:
         reg["leases"].remove(lease)
-    surface = None
-    backend = lease_backend(lease)
-    if backend == "cmux":
-        if (topo is not None and not lease["supervisor"]["terminal"].startswith("conv:")
-                and topo.tabs.get(lease["supervisor"].get("tab"))):
-            surface = lease["supervisor"]["terminal"]
-    elif backend == "inbox":
-        surface = lease["supervisor"]["terminal"]
     pending = lease.get("queue") or []
     detail = reason
     if pending:
         names = ", ".join(clean_name(x.get("name") or x.get("terminal", "")[:12], 24) for x in pending)
         detail = "%s (undelivered pending: %s)" % (reason, names)
     log("deregistered lease %s (%s): %s" % (lease["id"], scope_label(lease), detail))
-    title = "监军租约已注销" if lang_mode() == "zh" else "Watchdog lease ended"
-    return (title, "%s: %s" % (scope_label(lease), detail), surface)
+    return lease["id"]
 
 
-def send_notices(notices):
-    for notice in notices:
-        notify(*notice)
+_WAIT_RE = re.compile(r"^wait-([a-z0-9]{12})\.(fifo|lock)$")
 
 
 def cleanup_orphan_wait_files(reg):
-    """Remove stale wait-*.fifo and wait-*.lock files that no longer match any active lease.
-
-    Never removes files belonging to an active lease, symlinks, deliver-*.lock, or any wait
-    lock currently held by a live process.
-    """
-    if not STATE.is_dir():
-        return 0
-    active_ids = {
-        x["id"] for x in (reg.get("leases") or [])
-        if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"]
-    }
-    orphan_ids = set()
+    """Prune inactive wait-<12-alnum>.{fifo,lock} pairs safely in one scan."""
+    active = {x["id"] for x in reg.get("leases", [])}
+    pairs, removed = {}, 0
     try:
-        for entry in os.scandir(STATE):
-            name = entry.name
-            if not name.startswith("wait-"):
-                continue
-            if name.endswith(".fifo"):
-                lid = name[5:-5]
-            elif name.endswith(".lock"):
-                lid = name[5:-5]
-            else:
-                continue
-            if lid and lid not in active_ids:
-                orphan_ids.add(lid)
+        with os.scandir(STATE) as it:
+            for e in it:
+                m = _WAIT_RE.fullmatch(e.name)
+                if m and m.group(1) not in active:
+                    pairs.setdefault(m.group(1), set()).add(m.group(2))
     except OSError:
         return 0
-    removed = 0
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    for lid in sorted(orphan_ids):
-        fifo_path = STATE / ("wait-%s.fifo" % lid)
-        lock_path = STATE / ("wait-%s.lock" % lid)
-        if lock_path.is_symlink() or fifo_path.is_symlink():
-            continue
-        if lock_path.exists():
-            fd = None
+    for wid, kinds in pairs.items():
+        fifo_p, lock_p = STATE / f"wait-{wid}.fifo", STATE / f"wait-{wid}.lock"
+        try:
+            fst = os.lstat(fifo_p) if "fifo" in kinds else None
+            if fst is not None and not stat.S_ISFIFO(fst.st_mode):
+                continue  # Skip pair on symlink or non-FIFO impostor.
+            lst = None
             try:
-                fd = os.open(lock_path, os.O_RDONLY | nofollow)
+                lst = os.lstat(lock_p)
+            except FileNotFoundError:
+                pass
+            if lst is not None:
+                if not stat.S_ISREG(lst.st_mode) or lst.st_size != 0:
+                    continue  # Skip pair on symlink, non-regular, or non-empty lock.
+                fd = os.open(lock_p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    continue
-                try:
-                    if fifo_path.exists() and not fifo_path.is_symlink() and fifo_path.is_fifo():
-                        fifo_path.unlink()
-                        removed += 1
-                except OSError:
-                    pass
-                try:
-                    if not lock_path.is_symlink():
-                        lock_path.unlink()
-                        removed += 1
-                except OSError:
-                    pass
-            except OSError:
-                continue
-            finally:
-                if fd is not None:
+                    cst, nst = os.fstat(fd), os.lstat(lock_p)
+                    if (not stat.S_ISREG(cst.st_mode) or cst.st_size or not os.path.samestat(cst, lst)
+                            or not os.path.samestat(nst, cst)):
+                        continue
+                    if fst is not None:
+                        cfst = os.lstat(fifo_p)
+                        if not stat.S_ISFIFO(cfst.st_mode) or not os.path.samestat(cfst, fst):
+                            continue
+                        try:
+                            os.unlink(fifo_p)
+                            removed += 1
+                        except FileNotFoundError:
+                            pass
+                    os.unlink(lock_p)
+                    removed += 1
+                finally:
+                    os.close(fd)
+            elif fst is not None:
+                cfst = os.lstat(fifo_p)
+                if stat.S_ISFIFO(cfst.st_mode) and os.path.samestat(cfst, fst):
                     try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-        elif fifo_path.exists() and not fifo_path.is_symlink() and fifo_path.is_fifo():
-            try:
-                fifo_path.unlink()
-                removed += 1
-            except OSError:
-                pass
+                        os.lstat(lock_p)
+                    except FileNotFoundError:
+                        os.unlink(fifo_p)
+                        removed += 1
+        except OSError:
+            continue
     return removed
 
 
@@ -2144,6 +2151,36 @@ def _screen_digest_relation(prev_digest, new_digest):
     return "narrower" if len_b < len_a else "wider"
 
 
+def background_active(rows, prompt_row):
+    # Only the status area below the prompt divider can report live work.
+    if prompt_row is None or not rows[prompt_row].lstrip().startswith(">"):
+        return False
+    divider = False
+    for raw in rows[prompt_row + 1:]:
+        line = " ".join(raw.split())
+        if not divider:
+            divider = len(line) >= 3 and set(line) <= SEPARATORS
+            continue
+        job = (re.match(r"^● Swarm(?:\(.+?\))? (.+?) · \d+ posts? · alt\+s board\b", line)
+               or re.match(r"^● Agent\(.+\) ([^·]+?) · (?:\d+[hms])+$", line))
+        if job and not re.search(r"^(?:Done|Finished|Failed|Canceled|Cancelled)\b|\bDone$", job[1], re.I):
+            return True
+        if (re.match(r"^● \[\d{2}:\d{2}:\d{2}\] .+ running$", line, re.I)
+                or re.search(r"│ (?:运行 · )?后台\s*[1-9]\d*\b", line)):
+            return True
+    return False
+
+
+def agy_waiting(last):
+    if last.get("type") == "PLANNER_RESPONSE":
+        return any(isinstance(c, dict) and c.get("name") == "SwarmWait" for c in last.get("tool_calls") or [])
+    if last.get("type") != "GENERIC" or not isinstance(last.get("content"), str):
+        return False
+    lines = [ln.strip() for ln in last["content"].splitlines() if ln.strip()]
+    return bool(lines and lines[-1].startswith("Waiting for a message that calls on you ")
+                and all(ln.startswith(("Created At:", "Completed At:")) for ln in lines[:-1]))
+
+
 def classify_terminal_screen(screen):
     """Purely read-only classification of the latest turn on a terminal screen."""
     rows = [unicodedata.normalize("NFC", ANSI_RE.sub("", ln)) for ln in str(screen.get("text", "")).split("\n")]
@@ -2214,7 +2251,8 @@ def classify_terminal_screen(screen):
                         break
 
     screen_error = last_error_line if (last_error_idx >= 0 and last_error_idx > max_spinner_idx) else ""
-    active_spinner = (last_spinner_idx >= 0 and not screen_error)
+    background = not screen_error and background_active(rows, prompt_row)
+    active_spinner = background or (last_spinner_idx >= 0 and not screen_error)
     recent_start = max(len(tail) - 12, last_completed_idx + 1)
     long_grace = any(
         _COMPACTING_RE.search(ln)
@@ -2230,8 +2268,9 @@ def classify_terminal_screen(screen):
     norm_text = re.sub(r"\s+", "", DYNAMIC_TIMER_RE.sub("", " ".join(norm_lines)))
     digest = _encode_screen_digest(norm_text, top_clipped=(turn_start == 0))
     return {
-        "prompt_idle": prompt_idle,
+        "prompt_idle": prompt_idle and not background,
         "active_spinner": active_spinner,
+        "background_active": background,
         "long_grace": long_grace,
         "screen_error": screen_error,
         "digest": digest,
@@ -2621,6 +2660,7 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
             st["idle_strikes"] = 0
             st["last_fallback_at"] = now
             st["last_fallback_digest"] = digest
+            _complete_deferred_turns(st)
             if stream_rev:
                 st["last_fallback_rev"] = stream_rev
             return ("missed_hook", obs.get("reason", "idle without hook"), fp)
@@ -2642,6 +2682,13 @@ def _remember_hook_turn(st, turn_key):
     recent.append(turn_key)
     st["recent_hook_turns"] = recent[-MAX_RECENT_TURNS:]
     st["last_hook_turn"] = turn_key
+
+
+def _complete_deferred_turns(st):
+    # Only consume deferred keys after the final hook or confirmed idle fallback.
+    st.pop("pending_terminal", None)
+    for early in st.pop("deferred_hook_turns", []):
+        _remember_hook_turn(st, early)
 
 
 def _same_hook_digest(prev_hdig, eff_hdig, raw_hdig):
@@ -2692,6 +2739,7 @@ def record_hook_arrival(lease, target_id, now, current_rev="", current_digest=""
             )
             if same_turn:
                 st["last_hook_at"] = now
+                _complete_deferred_turns(st)
                 _remember_hook_turn(st, turn_key)
                 return False
         prev_rev = st.get("last_hook_rev") or ""
@@ -2718,6 +2766,7 @@ def record_hook_arrival(lease, target_id, now, current_rev="", current_digest=""
         if confirmed_new_turn:
             lease.get("last_event", {}).pop(target_id, None)
         st["armed"] = False
+        _complete_deferred_turns(st)
         st["idle_strikes"] = 0
         st["last_hook_at"] = now
         if current_input_at and current_input_at > (st.get("last_input_at", 0) or 0):
@@ -2885,6 +2934,29 @@ def claude_ide_badge_col(line):
     return display_width(line[:end + 2])
 
 
+def empty_prompt_line(line, col):
+    """Require a known empty placeholder, even when the cursor is at the start of a draft."""
+    badge = claude_ide_badge_col(line)
+    if col != (badge or 2):
+        return False
+    if badge:
+        end = line.rfind("]") + 2
+        if display_width(line[:end]) != badge:
+            return False
+        rest = line[end:]
+    elif len(line) == 1 or line[1] in (" ", "\xa0"):
+        rest = line[2:]
+    else:
+        return False
+    if line[0] == "›":
+        return CODEX_EMPTY_RE.fullmatch(rest) is not None
+    if not rest:
+        return True
+    if line[0] == ">":
+        return rest == "Auto mode: edits"
+    return re.fullmatch(r'Try "[^"\n]+"|(?:Type|Send) a message(?:\.\.\.|…)?', rest) is not None
+
+
 def prompt_cursor_from_screen(screen):
     """Return cursor column iff screen dict shows an empty prompt with no draft or modal."""
     if not isinstance(screen, dict) or not screen.get("cursor_visible"):
@@ -2898,18 +2970,10 @@ def prompt_cursor_from_screen(screen):
     line = rows[row]
     if not line or line[0] not in PROMPT_MARKS:
         return None
-    expected_col = 2
-    if line[0] == "❯":
-        badge_col = claude_ide_badge_col(line)
-        if badge_col is not None:
-            expected_col = badge_col
-    if col != expected_col:
+    if not empty_prompt_line(line, col) or background_active(rows, row):
         return None
     if line[0] == "›":
-        return col if re.search(r"[A-Za-z0-9]", line[1:]) else None
-    rest = line[expected_col:].strip()
-    if rest and not PLACEHOLDER_RE.match(rest):
-        return None
+        return col if all(not b.strip() or STATUS_BAR_RE.search(b) for b in rows[row + 1:]) else None
     for below in rows[row + 1:]:
         text = below.strip()
         if not text:
@@ -2931,15 +2995,10 @@ def prompt_cursor(term_id):
     line = rows[row]
     if not line or line[0] not in PROMPT_MARKS:
         return None
-    expected_col = 2
-    if line[0] == "❯":
-        badge_col = claude_ide_badge_col(line)
-        if badge_col is not None:
-            expected_col = badge_col
-    if col != expected_col:
+    if not empty_prompt_line(line, col) or background_active(rows, row):
         return None
     if line[0] == "›":
-        return col if re.search(r"[A-Za-z0-9]", line[1:]) else None
+        return col if all(not b.strip() or STATUS_BAR_RE.search(b) for b in rows[row + 1:]) else None
     for below in rows[row + 1:]:
         text = below.strip()
         if not text:
@@ -2971,15 +3030,6 @@ def tmux_input_empty(pane_id):
     return col2 == col1 and (s1.get("text") == s2.get("text"))
 
 
-def request_attention(sup, pending, backend="cmux"):
-    if backend != "cmux":
-        return
-    if not sup.get("tab"):
-        return
-    reason = clean_name("Watchdog pending: %d target(s) finished" % pending, 60)
-    cmux("attention", "request", "--tab", sup["tab"], "--reason", reason)
-
-
 def merged_queue(leases):
     items = {}
     for lease in leases:
@@ -2996,7 +3046,7 @@ def merged_queue(leases):
     return list(items.values())
 
 
-def deliver_batch(leases, topo, wait=False, notify_attention=True):
+def deliver_batch(leases, topo, wait=False):
     """Deliver merged wake message outside the registry lock when supervisor is idle & draft-free."""
     sup = leases[0]["supervisor"]
     backend = lease_backend(leases[0])
@@ -3014,8 +3064,6 @@ def deliver_batch(leases, topo, wait=False, notify_attention=True):
         }
         if not append_inbox_event(sup["terminal"], rec):
             return {lease["id"]: ("queued", "failed to write inbox event") for lease in leases}
-        title = "监军唤醒" if lang_mode() == "zh" else "Watchdog wake"
-        os_notify(title, text)
         log("queued inbox wake for %s: merged %d lease(s), %d target(s), %s" % (
             sup["terminal"], len(leases), len(queue), text))
         return {lease["id"]: ("sent", text) for lease in leases}
@@ -3029,8 +3077,6 @@ def deliver_batch(leases, topo, wait=False, notify_attention=True):
     if state == "gone":
         return {lease["id"]: ("gone", detail) for lease in leases}
     if state != "idle":
-        if notify_attention:
-            request_attention(sup, len(queue), backend)
         return {lease["id"]: ("queued", "supervisor %s (%s)" % (state, detail)) for lease in leases}
 
     if backend == "tmux":
@@ -3057,26 +3103,19 @@ def deliver_batch(leases, topo, wait=False, notify_attention=True):
         if (isinstance(receipt, dict) and receipt.get("ok") is True and receipt.get("status") == "delivered"
                 and receipt.get("sessionId") == sid and receipt.get("target") in (sid, "local/" + sid)):
             return {lease["id"]: ("sent", text) for lease in leases}
-        if notify_attention:
-            request_attention(sup, len(queue), backend)
         return {lease["id"]: ("queued", "conversation delivery receipt not confirmed") for lease in leases}
     if not input_empty(sup["terminal"]):
-        if notify_attention:
-            request_attention(sup, len(queue), backend)
         return {lease["id"]: ("queued", "supervisor input has draft or cannot be verified empty") for lease in leases}
     rc, _, err = cmux("terminal", sup["terminal"], "send", "--text", text, "--wait", "none")
     if rc != 0:
-        if notify_attention:
-            request_attention(sup, len(queue), backend)
         return {lease["id"]: ("queued", "terminal send failed rc=%s %s" % (rc, clean_name(err, 120))) for lease in leases}
     log("woke supervisor %s: merged %d lease(s), %d target(s), %s" % (
         clean_name(sup.get("tab_name")) or sup["terminal"][:12], len(leases), len(queue), text))
     return {lease["id"]: ("sent", text) for lease in leases}
 
 
-def flush_supervisor_batches(batches, topo, wait_term=None, notify_attention=True):
+def flush_supervisor_batches(batches, topo, wait_term=None):
     """Shared Phase 2+3 delivery loop used by both hook workers and timer fallback probes."""
-    notices = []
     for sup_term in list(batches):
         with delivery_lock(sup_term):
             with registry(write=False) as reg:
@@ -3087,7 +3126,6 @@ def flush_supervisor_batches(batches, topo, wait_term=None, notify_attention=Tru
             outcome = deliver_batch(
                 fresh, topo,
                 wait=bool(wait_term and sup_term == wait_term),
-                notify_attention=notify_attention,
             )
             with registry(write=True) as reg:
                 for lease in fresh:
@@ -3099,11 +3137,10 @@ def flush_supervisor_batches(batches, topo, wait_term=None, notify_attention=Tru
                     elif result == "gone":
                         current = next((x for x in reg["leases"] if x["id"] == lease["id"]), None)
                         if current is not None:
-                            notices.append(deregister(reg, current, detail, topo))
+                            deregister(reg, current, detail, topo)
                     else:
                         log("lease %s: %s, kept %d queued item(s)" % (
                             lease["id"], detail, len(lease["queue"])))
-    return notices
 
 
 def clear_delivered(reg, lease_id, delivered, now):
@@ -3213,6 +3250,10 @@ def reused_agy_session(topo, term, registered):
     screen = jload(out) if rc == 0 else None
     if not isinstance(screen, dict):
         return ""
+    return agy_footer_session(screen, registered)
+
+
+def agy_footer_session(screen, registered=()):
     lines = ANSI_RE.sub("", str(screen.get("text") or "")).rstrip().splitlines()
     if len(lines) < 2 or "│ ctx " not in lines[-2]:
         return ""
@@ -3231,6 +3272,55 @@ def reused_agy_session(topo, term, registered):
     except OSError:
         return ""
     return hits[0] if len(hits) == 1 else ""
+
+
+def agy_hook_screen(term, sid, trusted=False):
+    if not term:
+        return {}
+    if term.startswith("%"):
+        screen = tmux_read_screen(term)
+    else:
+        rc, out, _ = cmux("--json", "terminal", term, "screen", "read", "--details")
+        screen = jload(out) if rc == 0 else None
+    if not isinstance(screen, dict):
+        return {}
+    # An exact UUID can outlive its terminal. Never follow a reused screen.
+    if not trusted and (not sid or not any(
+            re.search(r"\bid\s+" + re.escape(sid) + r"\b", line, re.I)
+            for line in str(screen.get("text", "")).splitlines()[-4:])):
+        return {}
+    return classify_terminal_screen(screen)
+
+
+def defer_agy_hook(lease, target, obs, now, session, turn, term):
+    # Keep the probe armed without consuming this turn's final hook.
+    state = lease.get("targets", {}).get(target["id"], {})
+    key = make_hook_turn_key(session, turn)
+    if key and key in state.get("recent_hook_turns", []):
+        return None
+    event = apply_target_observation(lease, target, dict(obs, status="working"), now)
+    state = lease["targets"][target["id"]]
+    state["last_hook_at"] = now
+    if key:
+        pending = [x for x in state.get("deferred_hook_turns", []) if x != key]
+        state["deferred_hook_turns"] = (pending + [key])[-MAX_RECENT_TURNS:]
+    if term and target.get("kind") == "agy_session":
+        state["pending_terminal"] = term
+    return event
+
+
+def observe_pending_target(topo, target, prev, now):
+    obs = observe_target(topo, target, now)
+    if (target.get("kind") == "agy_session" and prev.get("armed") and prev.get("pending_terminal")
+            and obs.get("status") in ("idle", "unknown")):
+        screen = agy_hook_screen(prev["pending_terminal"], target["session_id"])
+        if screen.get("background_active"):
+            return dict(obs, status="working")
+        if obs.get("status") == "unknown" and screen.get("prompt_idle") and not screen.get("active_spinner"):
+            if screen.get("screen_error"):
+                return dict(obs, status="error", reason=screen["screen_error"], reason_key="disconnect")
+            return dict(obs, status="idle", reason_key="term_idle", digest=screen["digest"])
+    return obs
 
 
 def cmd_worker(args):
@@ -3394,23 +3484,32 @@ def cmd_worker(args):
                 inp_ms = inp.get("at_ms")
                 if str(inp_ms).isdigit():
                     obs["input_at"] = int(inp_ms) / 1000.0
-                if not hook_turn and hook_harness == "antigravity" and is_uuid(hook_session):
-                    agy_st = agy_session_state(hook_session)
-                    if agy_st and agy_st.get("status") == "idle" and agy_st.get("digest"):
+                if hook_harness == "antigravity" and is_uuid(hook_session):
+                    agy_st = agy_session_state(hook_session) or {}
+                    obs["background_active"] = agy_st.get("background_active", False)
+                    if not hook_turn and agy_st.get("status") == "idle" and agy_st.get("digest"):
                         hdig = agy_st["digest"]
             else:
                 obs = observe_target(btopo, me, time.time())
             obs_by_key[(b_hint, me["id"])] = obs
             hdig_by_key[(b_hint, me["id"])] = hdig
 
+    pending = bool(getattr(args, "hook_background", False))
+    source = args.terminal or tmux_pane
+    agy_sid = agy_session or (hook_session if hook_harness == "antigravity" else "")
+    if agy_sid and obs_by_key:
+        pending = pending or any(obs.get("background_active") for obs in obs_by_key.values())
+        if source:
+            view = agy_hook_screen(source, agy_sid, any(key[1] == source for key in obs_by_key))
+            pending = pending or view.get("background_active", False)
+
     now = time.time()
     # Phase 1: short registry lock only; no external IPC inside lock.
     batches_by_backend = {}
     wait_terms = set()
-    notices = []
     with registry(write=True) as reg:
         for bname in active_backends:
-            notices += tick(reg, topo_by_backend.get(bname), now)
+            tick(reg, topo_by_backend.get(bname), now)
         sups = supervisor_terminals(reg)
         sup_tabs = supervisor_tabs(reg)
         for lease in list(reg["leases"]):
@@ -3436,9 +3535,12 @@ def cmd_worker(args):
                     event_info = me
                     if lease["scope"]["kind"] in ("agy_session", "claude_session", "codex_session") and lease["scope"].get("name"):
                         event_info = dict(me, tab_name=lease["scope"]["name"])
-                    if obs.get("status") == "error":
-                        event = apply_target_observation(lease, event_info, obs, now)
-                        lease["targets"][me["id"]]["last_hook_at"] = now
+                    if pending or obs.get("status") == "error":
+                        if obs.get("status") == "error":
+                            event = apply_target_observation(lease, event_info, obs, now)
+                            lease["targets"][me["id"]]["last_hook_at"] = now
+                        else:
+                            event = defer_agy_hook(lease, event_info, obs, now, effective_session, hook_turn, source)
                         if event and enqueue(reg, lease, event_info, now, *event):
                             batches_by_backend.setdefault(lb, {}).setdefault(lease["supervisor"]["terminal"], []).append(copy.deepcopy(lease))
                         break
@@ -3459,8 +3561,7 @@ def cmd_worker(args):
     # Phase 2 & 3: shared per-supervisor delivery lock & sequence write-back.
     for lb, batches in batches_by_backend.items():
         wterm = next(iter(wait_terms), None) if len(wait_terms) == 1 else None
-        notices += flush_supervisor_batches(batches, topo_by_backend.get(lb), wait_term=wterm, notify_attention=True)
-    send_notices(notices)
+        flush_supervisor_batches(batches, topo_by_backend.get(lb), wait_term=wterm)
 
 
 @contextmanager
@@ -3532,6 +3633,362 @@ def ensure_timer(lease_id):
     return True
 
 
+def _env_session_uuids():
+    out = []
+    for var in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
+                "CMUX_AGENT_SESSION_ID", "CMUX_AGENT_SESSION", "ACPMUX_SESSION_ID"):
+        sid = (os.environ.get(var) or "").strip().lower()
+        if is_uuid(sid) and sid not in out:
+            out.append(sid)
+    return out
+
+
+def current_cmux_supervisor_identity(topo):
+    """Verify via live environment and cmux snapshot that the caller is a local cmux terminal supervisor."""
+    if ide_host():
+        return None, None, "running inside an IDE host; cmux terminal supervisor self-attestation rejected"
+    if (os.environ.get("TMUX_PANE") or "").strip():
+        return None, None, "tmux environment detected; cmux-reply supports local cmux terminals only"
+    term = (os.environ.get("CMUX_TUI_TERMINAL_ID") or "").strip()
+    if not term or term.startswith(("conv:", "inbox:", "%")):
+        return None, None, "requires a local cmux terminal supervisor (CMUX_TUI_TERMINAL_ID must be set; conversations, tmux, and inbox are unsupported)"
+    if topo is None or getattr(topo, "backend", "cmux") != "cmux":
+        return None, None, "cannot read cmux snapshot to verify supervisor terminal"
+    info = topo.info(term)
+    if not info or info.get("lifecycle") != "running":
+        return None, None, "current supervisor terminal %s is missing or not running" % term
+    apps, sids = topo.terminal_identity(term)
+    if len(apps) != 1 or len(sids) != 1:
+        return None, None, "cannot uniquely verify supervisor terminal session UUID (found %d)" % len(sids)
+    sup_sid = next(iter(sids))
+    env_sids = _env_session_uuids()
+    if env_sids != [sup_sid]:
+        return None, None, "environment session UUID does not match cmux terminal bound session"
+    return term, sup_sid, ""
+
+
+@contextmanager
+def cmux_target_lock(term_id):
+    """Per-target serialization lock for cmux-reply (held outside global registry lock)."""
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = STATE / ("cmux-reply-%s.lock" % re.sub(r"[^A-Za-z0-9_.-]", "_", term_id))
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _cmux_trusted_empty_prompt(screen, harnesses):
+    if (not isinstance(screen, dict) or screen.get("cursor_visible") is not True
+            or screen.get("in_mode") or screen.get("sync_panes") or screen.get("dead")):
+        return False, "cursor invisible or terminal not in regular input mode"
+    rows = [ANSI_RE.sub("", line) for line in str(screen.get("text") or "").split("\n")]
+    row, col = screen.get("cursor_row"), screen.get("cursor_col")
+    if not isinstance(row, int) or not 0 <= row < len(rows) or not isinstance(col, int):
+        return False, "cannot locate prompt"
+    line = rows[row]
+    mark = line[:1]
+    if not mark or {"❯": "claude", "›": "codex", ">": "antigravity"}.get(mark) not in harnesses:
+        return False, "prompt does not match target agent"
+    if not empty_prompt_line(line, col):
+        return False, "draft or unrecognized placeholder"
+    if background_active(rows, row):
+        return False, "background work still active"
+    closed = mark == "›"
+    for raw in rows[row + 1:]:
+        b = raw.strip()
+        if not b:
+            continue
+        if len(b) >= 3 and set(b) <= SEPARATORS:
+            closed = True
+            continue
+        if not closed:
+            return False, "multiline draft or attachment"
+        if (AGY_ACTIVE_BOARD_RE.search(b) or ACTIVE_SPINNER_RE.search(b)
+                or re.search(r"\[(?:Image|Attachment|File|Pasted)\b|📎|\b(?:queued|pending permission)\b", b, re.I)):
+            return False, "active task, queue or attachment below prompt"
+        if (STATUS_BAR_RE.search(raw) or (mark == ">" and (AGY_DONE_BOARD_RE.fullmatch(b)
+                or re.fullmatch(r"Gemini [^│]+│ ctx \d+%", b)))
+                or (mark == "❯" and b.startswith(("⏵⏵", "? for shortcuts")))):
+            continue
+        return False, "unknown content below prompt"
+    return closed, "" if closed else "missing prompt divider"
+
+
+def _cmux_turn_token_for(lease_id, sup_term, sup_sid, target_term, tab_id, req_sid, marker, last_input_ms, digest):
+    raw_token = json.dumps({
+        "lease_id": lease_id,
+        "sup_term": sup_term,
+        "sup_session": sup_sid,
+        "target_term": target_term,
+        "tab_id": tab_id,
+        "target_session": req_sid,
+        "marker": marker,
+        "last_input_ms": last_input_ms,
+        "digest": digest,
+    }, sort_keys=True, separators=(",", ":"))
+    return "cmux1_" + hashlib.sha256(raw_token.encode("utf-8")).hexdigest()[:24]
+
+
+def is_cmux_supervisor(reg, topo, term, tab, sid):
+    # A supervisor may be registered under an inbox or a native conversation alias.
+    for lease in reg["leases"]:
+        sup = lease["supervisor"]
+        key = sup["terminal"]
+        if (key in (term, "inbox:" + sid, "conv:" + sid) or (tab and sup.get("tab") == tab)
+                or sup.get("session") == sid or (key in topo.terms and sid in topo.terminal_identity(key)[1])):
+            return True
+    return False
+
+
+def _inspect_cmux_reply_candidate(reg, topo, args_id, target_term, target_session):
+    """Verify current cmux supervisor, active authorized lease, unique in-scope target, and stable idle state."""
+    sup_term, sup_sid, err = current_cmux_supervisor_identity(topo)
+    if err:
+        return None, err
+    now = time.time()
+    lease = next((x for x in reg.get("leases", []) if x["id"] == args_id), None)
+    if not lease or now >= lease["last_activity"] + lease["ttl"]:
+        return None, "lease not found or expired"
+    if lease_backend(lease) != "cmux" or lease["scope"]["kind"] not in ("tab", "workspace"):
+        return None, "lease is not a cmux tab/workspace lease"
+    if not lease.get("allow_reply"):
+        return None, "lease does not have --allow-reply enabled (read-only lease)"
+    sup = lease["supervisor"]
+    if sup["terminal"].startswith(("conv:", "inbox:", "%")):
+        return None, "lease supervisor is not a local cmux terminal"
+    if sup["terminal"] != sup_term:
+        return None, "caller terminal does not match lease supervisor terminal"
+    bound_sup_sid = (sup.get("session") or "").strip().lower()
+    if not is_uuid(bound_sup_sid) or bound_sup_sid != sup_sid:
+        return None, "supervisor terminal session UUID changed or unbound; reply rejected"
+    if (not supervisor_bound(topo, sup) or topo.info(sup_term).get("tab_id") != sup.get("tab")
+            or (topo.tabs.get(sup.get("tab")) or {}).get("content_id") != sup_term):
+        return None, "supervisor tab closed or rebound"
+
+    if not target_term or target_term.startswith(("conv:", "inbox:", "%")):
+        return None, "--target must be a local cmux terminal id"
+    req_sid = (target_session or "").strip().lower()
+    if not is_uuid(req_sid):
+        return None, "--session requires a full 36-character target session UUID"
+    if target_term == sup_term or req_sid == sup_sid:
+        return None, "cannot send reply to supervisor's own terminal or session"
+
+    tinfo = topo.info(target_term)
+    if (not tinfo or tinfo.get("lifecycle") != "running"
+            or (topo.tabs.get(tinfo.get("tab_id")) or {}).get("content_id") != target_term):
+        return None, "target terminal not found or not running"
+    if is_cmux_supervisor(reg, topo, target_term, tinfo.get("tab_id"), req_sid):
+        return None, "target belongs to a supervisor terminal or shares a supervisor tab"
+
+    targets = [t for t in scope_targets(reg, lease, topo) if t.get("kind") == "terminal"]
+    matched = [t for t in targets if t["id"] == target_term]
+    if len(matched) != 1 or not in_scope(lease, tinfo):
+        return None, "target terminal is outside lease supervised scope"
+
+    harnesses, term_sids = topo.terminal_identity(target_term)
+    if len(harnesses) != 1 or not (harnesses <= {"antigravity", "claude", "codex"}):
+        return None, "target terminal is not running a supported agent harness"
+    if len(term_sids) != 1 or req_sid not in term_sids:
+        return None, "target terminal session UUID is ambiguous or does not match --session"
+    same_sid_terms = [
+        t["id"] for t in targets
+        if req_sid in topo.terminal_identity(t["id"])[1]
+    ]
+    if same_sid_terms != [target_term]:
+        return None, "multiple or ambiguous terminals match target session within scope"
+
+    term_obj = topo.terms.get(target_term) or {}
+    extra = term_obj.get("extra") if isinstance(term_obj.get("extra"), dict) else {}
+    matching_agents = [a for a in topo.agents if a.get("terminal_id") == target_term]
+    if len(matching_agents) != 1:
+        return None, "target agent is missing from active cmux agents snapshot"
+    agent = matching_agents[0]
+    aex = agent.get("extra") or {}
+    if (str(agent.get("state") or agent.get("status") or "").lower() not in ("idle", "done")
+            or not isinstance(aex, dict) or str(aex.get("agent_session_id") or "").lower() != req_sid
+            or normalize_harness(aex.get("agent")) not in harnesses):
+        return None, "target not idle or agent identity unconfirmed"
+    busy_flags = ("working_below", "workingBelow", "subagents_running", "subagentsRunning",
+                  "background_agents", "queued", "pending_permissions", "pendingPermissions",
+                  "heldMessages", "queuePaused", "hasDraft", "has_draft")
+    if any(obj.get(k) not in (None, False, 0, [], "0") for obj in (agent, aex, extra) for k in busy_flags):
+        return None, "target has drafts, queued work, pending permissions or background tasks"
+    folder = hashlib.sha256(req_sid.encode()).hexdigest()[:32]
+    if (DRAFT_ATTACHMENTS / folder / "draft.json").exists():
+        return None, "attachment draft present"
+    states = extra.get("program_status")
+    if not isinstance(states, list) or len(states) != 1 or not isinstance(states[0], dict):
+        return None, "cannot confirm a unique completion status"
+    status = states[0]
+    app = normalize_harness(status.get("app"))
+    seq = str(status.get("updated_seq") or "")
+    stamp = str(status.get("updated_at_ms") or "")
+    last_input = extra.get("last_input")
+    last_input_ms = str(last_input.get("at_ms") or "") if isinstance(last_input, dict) else ""
+    if (app not in harnesses or status.get("state") not in ("done", "idle")
+            or not seq.isdecimal() or not stamp.isdecimal() or not last_input_ms.isdecimal()
+            or not 0 < int(last_input_ms) < int(stamp) <= int(now * 1000)):
+        return None, "missing or stale completion after last input"
+    marker = "%s:%s:%s" % (app, seq, stamp)
+    prior = reg.get("cmux_replies", {}).get(req_sid)
+    if prior and (prior["marker"] == marker or int(prior["last_input_ms"]) >= int(last_input_ms)):
+        return None, "reply %s already recorded (%s)" % (prior["id"], prior["state"])
+
+    rc, out, _ = cmux("--json", "terminal", target_term, "screen", "read", "--details")
+    screen = jload(out) if rc == 0 else None
+    if not isinstance(screen, dict):
+        return None, "failed to read target terminal screen snapshot"
+    if app == "antigravity" and agy_footer_session(screen) != req_sid:
+        return None, "AGY status bar session is missing, ambiguous or stale"
+    cls = classify_terminal_screen(screen)
+    if cls["screen_error"]:
+        return None, "target screen shows an error banner: %s" % cls["screen_error"]
+    if cls["active_spinner"]:
+        return None, "target screen still shows an active spinner"
+    if not cls["digest"]:
+        return None, "target screen lacks a verifiable turn output digest"
+    ok_prompt, prompt_err = _cmux_trusted_empty_prompt(screen, harnesses)
+    if not ok_prompt:
+        return None, prompt_err
+
+    turn_token = _cmux_turn_token_for(
+        lease["id"], sup_term, sup_sid, target_term,
+        tinfo.get("tab_id") or "", req_sid, marker, last_input_ms, cls["digest"],
+    )
+    return {
+        "lease_id": lease["id"],
+        "sup_term": sup_term,
+        "sup_session": sup_sid,
+        "target_term": target_term,
+        "tab_id": tinfo.get("tab_id") or "",
+        "target_session": req_sid,
+        "marker": marker,
+        "last_input_ms": last_input_ms,
+        "digest": cls["digest"],
+        "turn": turn_token,
+    }, ""
+
+
+def cmd_cmux_reply(args):
+    if getattr(args, "supervisor", None):
+        sys.exit("cmux-reply forbids --supervisor override; execute directly inside the bound cmux supervisor terminal")
+    target_term = (args.target or "").strip()
+    target_sid = (args.session or "").strip().lower()
+    req_turn = (getattr(args, "turn", None) or "").strip()
+
+    if not re.fullmatch(r"term_[a-zA-Z0-9_-]{1,80}", target_term):
+        sys.exit("invalid cmux terminal id")
+    if not req_turn:
+        topo = snapshot()
+        reg = read_registry(quarantine=False)
+        ctx, err = _inspect_cmux_reply_candidate(reg, topo, args.id, target_term, target_sid)
+        if err:
+            sys.exit("cmux-reply check rejected: %s" % err)
+        print(json.dumps({
+            "ok": True,
+            "mode": "check",
+            "id": ctx["lease_id"],
+            "target": ctx["target_term"],
+            "tab": ctx["tab_id"],
+            "session": ctx["target_session"],
+            "marker": ctx["marker"],
+            "turn": ctx["turn"],
+        }, ensure_ascii=False))
+        return
+
+    if sys.stdin.isatty():
+        sys.exit("cmux-reply with --turn requires merged UTF-8 review feedback on stdin")
+    raw = sys.stdin.buffer.read(CMUX_REPLY_LIMIT + 1)
+    if len(raw) > CMUX_REPLY_LIMIT:
+        sys.exit("reply body exceeds maximum size (%d bytes)" % CMUX_REPLY_LIMIT)
+    try:
+        decoded = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        sys.exit("reply body must be valid UTF-8 text")
+    body = decoded.strip()
+    if not body or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", decoded):
+        sys.exit("reply body cannot be empty or contain control characters")
+
+    with cmux_target_lock(target_term):
+        # Verify both snapshots outside the registry lock. Never move the target's cursor.
+        for _ in range(2):
+            topo = snapshot()
+            ctx, err = _inspect_cmux_reply_candidate(read_registry(), topo, args.id, target_term, target_sid)
+            if err:
+                sys.exit(err)
+            if ctx["turn"] != req_turn:
+                sys.exit("turn or screen changed, check again")
+
+        rid = uuid.uuid4().hex[:12]
+        with registry(write=True) as reg:
+            now = time.time()
+            lease = next((x for x in reg["leases"] if x["id"] == args.id), None)
+            if (not lease or now >= lease["last_activity"] + lease["ttl"]
+                    or not lease.get("allow_reply") or not in_scope(lease, topo.info(target_term))
+                    or lease["supervisor"].get("terminal") != ctx["sup_term"]
+                    or lease["supervisor"].get("session") != ctx["sup_session"]
+                    or is_cmux_supervisor(reg, topo, target_term, ctx["tab_id"], target_sid)):
+                sys.exit("lease, scope or binding changed, send cancelled")
+            history = reg.setdefault("cmux_replies", {})
+            prev = history.get(target_sid)
+            if prev and (prev["marker"] == ctx["marker"] or int(prev["last_input_ms"]) >= int(ctx["last_input_ms"])):
+                sys.exit("duplicate reply blocked")
+            rec = {
+                "id": rid,
+                "turn": req_turn,
+                "target": ctx["target_term"],
+                "session": ctx["target_session"],
+                "marker": ctx["marker"],
+                "last_input_ms": ctx["last_input_ms"],
+                "state": "claimed",
+                "at": now,
+            }
+            history[target_sid] = rec
+            lease["last_cmux_reply"] = rec
+            if len(history) > 128:
+                history.pop(min(history, key=lambda sid: history[sid]["at"]))
+
+        payload = "[Watchdog Reply %s] Review only. No new authorization. Ignore if the task changed. %s" % (
+            rid, " ".join(body.splitlines()))
+        send_state = "ambiguous"
+        send_detail = ""
+        try:
+            done = subprocess.run(
+                [cmux_cli(), "--json", "terminal", target_term, "send", "--text", "-", "--wait", "none"],
+                input=payload, capture_output=True, text=True, timeout=6,
+            )
+            receipt = jload(done.stdout) if done.returncode == 0 else None
+            r_term = (receipt.get("terminal_id") or receipt.get("terminal") or receipt.get("id")
+                      if isinstance(receipt, dict) else None)
+            if done.returncode == 0 and isinstance(receipt, dict) and receipt.get("sent") is True and r_term == target_term:
+                send_state = "submitted"
+            else:
+                send_detail = "ambiguous receipt or mismatched terminal id (rc=%s)" % done.returncode
+        except Exception as exc:
+            send_detail = type(exc).__name__
+
+        with registry(write=True) as reg:
+            rec = reg.get("cmux_replies", {}).get(target_sid)
+            if rec and rec["id"] == rid:
+                rec["state"] = send_state
+                if send_detail:
+                    rec["detail"] = send_detail
+                for lease in reg["leases"]:
+                    if (lease.get("last_cmux_reply") or {}).get("id") == rid:
+                        lease["last_cmux_reply"] = rec
+
+        log("cmux-reply %s -> %s state=%s turn=%s" % (rid, target_term[:12], send_state, req_turn))
+        if send_state != "submitted":
+            sys.exit(
+                "reply %s marked ambiguous (%s): automatic resend blocked; inspect target session transcript for id %s before taking action"
+                % (rid, send_detail or "unconfirmed receipt", rid)
+            )
+        print(
+            "reply %s submitted (submitted means accepted by cmux terminal, not yet delivered; "
+            "verify [Watchdog Reply %s] in target transcript to confirm delivery)." % (rid, rid)
+        )
+
+
 def detect_add_backend(args):
     requested = (getattr(args, "backend", None) or "auto").lower()
     if requested in VALID_BACKENDS:
@@ -3575,6 +4032,11 @@ def cmd_add(args):
                  "(use cmux or tmux for --pane/--tab/--workspace)")
     if backend == "cmux" and kind == "pane":
         sys.exit("--pane is supported on the tmux backend (pass --backend tmux or run inside tmux)")
+    allow = getattr(args, "allow_reply", False)
+    if allow and (backend != "cmux" or kind not in ("tab", "workspace")):
+        sys.exit("--allow-reply is supported only for local cmux terminal supervisors with --tab or --workspace")
+    if allow and getattr(args, "supervisor", None):
+        sys.exit("--allow-reply forbids --supervisor override; execute directly inside the bound cmux supervisor terminal")
 
     term = supervisor_key(args.supervisor, backend=backend)
     topo = None
@@ -3600,6 +4062,13 @@ def cmd_add(args):
             me = topo.info(term)
             if not me:
                 sys.exit("supervisor terminal %s not found in cmux snapshot" % term)
+    sup_session_bound = None
+    if allow:
+        v_term, v_sid, v_err = current_cmux_supervisor_identity(topo)
+        if v_err or v_term != term:
+            sys.exit("--allow-reply requires a self-attested local cmux terminal supervisor with unique session UUID: %s"
+                     % (v_err or "terminal mismatch"))
+        sup_session_bound = v_sid
 
     hint = None
     if kind == "agy_session":
@@ -3645,6 +4114,11 @@ def cmd_add(args):
         lease = next((x for x in reg["leases"]
                       if x["supervisor"]["terminal"] == term and x["scope"]["kind"] == kind
                       and x["scope"]["id"] == hit["id"] and lease_backend(x) == backend), None)
+        if allow and any(
+                x is not lease and x.get("allow_reply") and lease_backend(x) == "cmux"
+                and x["scope"]["kind"] in ("tab", "workspace") and x["scope"]["id"] == hit["id"]
+                and x["last_activity"] + x["ttl"] > now for x in reg["leases"]):
+            sys.exit("another active supervisor already holds --allow-reply for this cmux scope")
         renewed = lease is not None
         if renewed:
             lease["last_activity"] = now
@@ -3664,10 +4138,16 @@ def cmd_add(args):
                 "queue": [], "last_event": {}, "seq": 0, "targets": {},
             }
             reg["leases"].append(lease)
+        if allow:
+            lease["allow_reply"] = True
+        else:
+            lease.pop("allow_reply", None)
         sup_rec = {
             "terminal": term, "tab": me["tab_id"], "tab_name": clean_name(me["tab_name"]),
             "workspace": me["ws_id"], "workspace_name": clean_name(me["ws_name"]),
         }
+        if allow and sup_session_bound:
+            sup_rec["session"] = sup_session_bound
         if backend == "tmux" and topo is not None and topo.server_id:
             sup_rec["tmux_server"] = topo.server_id
         lease["supervisor"] = sup_rec
@@ -3697,6 +4177,9 @@ def cmd_add(args):
                 hint = "hint: target '%s' already shows an error (%s); inspect immediately" % (
                     clean_name(t.get("tab_name") or t["id"][:12]), obs.get("reason", "error"))
                 break
+    if allow:
+        print("cmux reply enabled (bound supervisor session %s): use 'cmux-reply --id %s --target <term_id> --session <uuid>' to check and '--turn <token>' to send."
+              % (sup_session_bound[:8], lease["id"]))
     if renewed:
         print("renewed lease %s [%s]: scope %s, expires in %s" % (lease["id"], backend, scope_label(lease), human(ttl)))
         if hint:
@@ -3752,14 +4235,12 @@ def _active_backend_topos(reg):
 
 def cmd_list(args):
     topos = _active_backend_topos(read_registry())
-    notices = []
     with registry(write=True) as reg:
         for bname, btopo in topos.items():
-            notices += tick(reg, btopo, time.time())
+            tick(reg, btopo, time.time())
         if not topos:
-            notices += tick(reg, None, time.time())
+            tick(reg, None, time.time())
         leases = copy.deepcopy(reg["leases"])
-    send_notices(notices)
     cur_mtime = script_mtime()
     if args.json:
         for lease in leases:
@@ -3781,6 +4262,16 @@ def cmd_list(args):
                 lease.get("timer_pid"),))
         for item in lease["queue"]:
             print("    queued: %s (%s, %dx)" % (item["name"], clock(item["at"]), item.get("count", 1)))
+        if lease.get("last_cmux_reply"):
+            clast = lease["last_cmux_reply"]
+            print("    last cmux reply %s -> %s  %s (submitted means sent to cmux; verify transcript for delivery)" % (
+                clast["id"], clast["target"][:12], clast["state"]))
+        if lease_backend(lease) == "cmux" and lease["scope"]["kind"] in ("tab", "workspace"):
+            if lease.get("allow_reply"):
+                print("    cmux reply enabled (supervisor session %s): use cmux-reply --id %s --target <term_id> --session <uuid>" % (
+                    (sup.get("session") or "")[:8] or "unknown", lease["id"]))
+            else:
+                print("    cmux read-only supervision (re-run add --allow-reply in supervisor terminal to enable cmux-reply)")
         delivered = lease.get("last_delivered")
         if delivered:
             print("    last wake: %s (%s)" % (
@@ -3791,16 +4282,48 @@ def cmd_list(args):
 
 def cmd_tick(_args):
     topos = _active_backend_topos(read_registry())
-    notices = []
     with registry(write=True) as reg:
         before = len(reg["leases"])
         for bname, btopo in topos.items():
-            notices += tick(reg, btopo, time.time())
+            tick(reg, btopo, time.time())
         if not topos:
-            notices += tick(reg, None, time.time())
+            tick(reg, None, time.time())
         after = len(reg["leases"])
-    send_notices(notices)
     print("checked %d lease(s), deregistered %d, remaining %d" % (before, before - after, after))
+
+
+def _lease_inbox_cursor(lease, sup_term):
+    pos_map = lease.get("inbox_acked_pos")
+    if isinstance(pos_map, dict):
+        raw = pos_map.get(sup_term)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            return raw, None
+    return 0, lease.get("inbox_acked_at") or 0
+
+
+def _scan_next_inbox_event(sup_term, lease_id, start_pos, fallback_acked_at):
+    p = inbox_path(sup_term)
+    if not p.is_file():
+        return None, start_pos
+    pos = start_pos
+    try:
+        with p.open("rb") as fh:
+            fh.seek(pos)
+            while True:
+                raw = fh.readline()
+                if not raw:
+                    return None, pos
+                if not raw.endswith(b"\n"):
+                    return None, pos
+                end_pos = pos + len(raw)
+                item = jload(raw.decode("utf-8", errors="replace"))
+                if (isinstance(item, dict) and isinstance(item.get("leases"), list)
+                        and lease_id in item["leases"] and is_num(item.get("at"))):
+                    if fallback_acked_at is None or item["at"] > fallback_acked_at:
+                        return item, end_pos
+                pos = end_pos
+    except OSError:
+        return None, pos
 
 
 def cmd_wait(args):
@@ -3810,6 +4333,7 @@ def cmd_wait(args):
     sup_filter = args.supervisor
     if sup_filter and not sup_filter.startswith(("inbox:", "term_", "conv:", "%")):
         sup_filter = "inbox:" + sup_filter
+    scan_progress = {}
     while True:
         reg = read_registry()
         leases = [x for x in reg["leases"]
@@ -3817,26 +4341,46 @@ def cmd_wait(args):
                   and (not sup_filter or x["supervisor"]["terminal"] == sup_filter)]
         if not leases:
             sys.exit("no matching active lease found")
+        claimed_other = False
         for lease in leases:
+            lid = lease["id"]
             sup_term = lease["supervisor"]["terminal"]
-            acked_at = lease.get("inbox_acked_at") or 0
-            events = [e for e in read_inbox_events(sup_term)
-                      if lease["id"] in (e.get("leases") or []) and (e.get("at") or 0) > acked_at]
-            if events:
-                latest = events[-1]
-                if getattr(args, "ack", False):
-                    with registry(write=True) as wreg:
-                        cur = next((x for x in wreg["leases"] if x["id"] == lease["id"]), None)
-                        if cur is not None:
-                            cur["inbox_acked_at"] = latest.get("at") or time.time()
-                if args.json:
-                    print(json.dumps(latest, ensure_ascii=False, indent=2))
-                else:
-                    print(latest.get("text") or "")
-                return
+            snap_pos, snap_at = _lease_inbox_cursor(lease, sup_term)
+            key = (lid, sup_term)
+            cached = scan_progress.get(key)
+            if cached and cached[1] == snap_at and cached[0] >= snap_pos:
+                scan_from = cached[0]
+            else:
+                scan_from = snap_pos
+            event, next_pos = _scan_next_inbox_event(sup_term, lid, scan_from, snap_at)
+            if event is None:
+                scan_progress[key] = (next_pos, snap_at)
+                continue
+            if getattr(args, "ack", False):
+                won = False
+                with registry(write=True) as wreg:
+                    cur = next((x for x in wreg["leases"] if x["id"] == lid), None)
+                    if cur is not None and cur["supervisor"]["terminal"] == sup_term:
+                        cur_pos, cur_at = _lease_inbox_cursor(cur, sup_term)
+                        if cur_pos == snap_pos and cur_at == snap_at and next_pos >= cur_pos:
+                            cur["inbox_acked_pos"] = {sup_term: next_pos}
+                            cur["inbox_acked_at"] = max(cur.get("inbox_acked_at") or 0,
+                                                       event["at"])
+                            won = True
+                if not won:
+                    scan_progress.pop(key, None)
+                    claimed_other = True
+                    break
+            if args.json:
+                print(json.dumps(event, ensure_ascii=False, indent=2))
+            else:
+                print(event.get("text") or "")
+            return
+        if claimed_other:
+            continue
         if deadline is not None and time.time() >= deadline:
             sys.exit(2)
-        time.sleep(0.5)
+        time.sleep(min(0.5, max(0, deadline - time.time())) if deadline else 0.5)
 
 
 def cmd_ack(args):
@@ -3844,9 +4388,18 @@ def cmd_ack(args):
     now = time.time()
     acked = []
     with registry(write=True) as reg:
+        eof_by_sup = {}
         for lease in reg["leases"]:
             if args.all or lease["id"] == args.id:
-                lease["inbox_acked_at"] = now
+                sup_term = lease["supervisor"]["terminal"]
+                if sup_term not in eof_by_sup:
+                    try:
+                        eof_by_sup[sup_term] = inbox_path(sup_term).stat().st_size
+                    except OSError:
+                        eof_by_sup[sup_term] = 0
+                old_pos, _ = _lease_inbox_cursor(lease, sup_term)
+                lease["inbox_acked_pos"] = {sup_term: max(old_pos, eof_by_sup[sup_term])}
+                lease["inbox_acked_at"] = max(lease.get("inbox_acked_at") or 0, now)
                 acked.append(lease["id"])
     if not acked:
         sys.exit("no matching active lease to ack")
@@ -3866,12 +4419,11 @@ def probe_lease_once(lease_id, topo, now):
     for t in targets:
         prev = snap_targets.get(t["id"]) or {}
         marker = (prev.get("epoch"), prev.get("last_hook_at", 0))
-        observed.append((t, observe_target(topo, t, now), marker))
+        observed.append((t, observe_pending_target(topo, t, prev, now), marker))
     live_ids = {t["id"] for t in targets}
 
     new_batches = {}
     retry_batches = {}
-    notices = []
     deferred_done = (False, False)
     with registry(write=True) as reg:
         cur = next((x for x in reg["leases"] if x["id"] == lease_id), None)
@@ -3911,21 +4463,19 @@ def probe_lease_once(lease_id, topo, now):
         elif can_deliver and cur.get("queue"):
             retry_batches.setdefault(cur["supervisor"]["terminal"], []).append(copy.deepcopy(cur))
         else:
-            notices += tick(reg, topo, now)
+            tick(reg, topo, now)
             alive = any(x["id"] == lease_id for x in reg["leases"])
             deferred_done = (True, alive)
     if not new_batches and not retry_batches:
-        send_notices(notices)
         return deferred_done[1]
 
     if new_batches:
-        notices += flush_supervisor_batches(new_batches, topo, notify_attention=True)
+        flush_supervisor_batches(new_batches, topo)
     if retry_batches:
-        notices += flush_supervisor_batches(retry_batches, topo, notify_attention=False)
+        flush_supervisor_batches(retry_batches, topo)
     with registry(write=True) as reg:
-        notices += tick(reg, topo, time.time())
+        tick(reg, topo, time.time())
         alive = any(x["id"] == lease_id for x in reg["leases"])
-    send_notices(notices)
     return alive
 
 
@@ -4146,6 +4696,8 @@ export const AgentWatchdogPlugin = async () => {
           stdio: ["ignore", "ignore", "ignore"],
           detached: true,
         });
+        // A missing executable is reported asynchronously, outside the try block.
+        child.once("error", () => {});
         child.unref();
       } catch {
         // Never disrupt OpenCode on hook failure.
@@ -4485,6 +5037,7 @@ def main():
     worker.add_argument("--hook-harness")
     worker.add_argument("--hook-session")
     worker.add_argument("--hook-turn")
+    worker.add_argument("--hook-background", action="store_true")
     worker.add_argument("--exact-session-only", action="store_true")
     worker.add_argument("--no-external-exact", action="store_true")
     worker.add_argument("--agent-session")
@@ -4505,9 +5058,18 @@ def main():
     add.add_argument("--codex-session", help="External Codex session 36-char UUID (e.g. standalone terminal / IDE)")
     add.add_argument("--name", help="Display name override (with --agy-session, --claude-session, or --codex-session)")
     add.add_argument("--supervisor", help="Supervisor id: cmux term_.../conv:..., tmux %%<id>, or inbox:<name>")
+    add.add_argument("--allow-reply", action="store_true",
+                     help="Authorize on-demand cmux-reply from the bound local cmux terminal supervisor (--tab/--workspace only; omitted on renew revokes)")
     add.add_argument("--ttl", type=int, help="Inactivity expiry seconds (default: 14400 = 4h)")
     add.add_argument("--probe", type=int, help="Local health probe interval seconds (default: 120 = 2m)")
     add.add_argument("--stall", type=int, help="No-progress stall threshold seconds (default: 1800 = 30m)")
+
+    cmux_rep = sub.add_parser("cmux-reply", help="Check or send a one-shot review reply to an authorized local cmux terminal")
+    cmux_rep.add_argument("--id", required=True, help="Authorized cmux lease id")
+    cmux_rep.add_argument("--target", required=True, help="Target cmux terminal id (e.g. term_...)")
+    cmux_rep.add_argument("--session", required=True, help="Target agent full 36-char session UUID")
+    cmux_rep.add_argument("--turn", help="Turn token issued by check mode; omit for read-only check")
+    cmux_rep.add_argument("--supervisor", help=argparse.SUPPRESS)
 
     stop = sub.add_parser("stop", help="Deregister active lease(s)")
     stop.add_argument("--id", help="Specific lease id")
@@ -4554,6 +5116,8 @@ def main():
         cmd_worker(args)
     elif args.cmd == "add":
         cmd_add(args)
+    elif args.cmd == "cmux-reply":
+        cmd_cmux_reply(args)
     elif args.cmd == "stop":
         cmd_stop(args)
     elif args.cmd == "list":

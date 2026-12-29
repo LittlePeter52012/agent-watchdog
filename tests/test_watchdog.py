@@ -317,6 +317,43 @@ class TestAdaptersInstallUninstall(unittest.TestCase):
             cu_after = json.loads((home / ".cursor/hooks.json").read_text())
             self.assertEqual(cu_after["hooks"]["stop"], [{"command": similar}])
 
+    def test_cursor_stop_without_transcript_and_gemini_after_agent(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            sid = "11111111-1111-4111-8111-112233445566"
+            cursor = dict(conversation_id=sid, hook_event_name="stop", generation_id="generation-1",
+                          cursor_version="1.0", status="completed", loop_count=0)
+            gemini = dict(session_id=sid, hook_event_name="AfterAgent", prompt_response="done")
+            # The parser must distinguish all three routes, even if the session IDs coincide.
+            for data, harness, turn in [(dict(cursor, transcript_path=None), "cursor", "generation-1"),
+                                         (dict(cursor, transcript_path="/tmp/session.log"), "cursor", "generation-1"),
+                                         (gemini, "gemini", ""),
+                                         (dict(conversationId=sid, hookEventName="Stop", turnId="a"), "antigravity", "a")]:
+                info = mod.parse_hook_payload(data)
+                self.assertEqual((info["harness"], info["session_id"], info["turn_id"]), (harness, sid, turn))
+                self.assertEqual(info["is_agy"], harness == "antigravity")
+
+    def test_opencode_missing_hook_leaves_host_running(self):
+        import shutil
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js not installed")
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            missing = str(Path(td) / "missing-binary")
+            mod.PYTHON_BIN = missing
+            preset = REPO_ROOT / "presets/opencode-plugin/agent-watchdog.js"
+            for source in (preset.read_text(), mod.opencode_plugin_source()):
+                exercise = """
+const plugin = await AgentWatchdogPlugin();
+await plugin.event({event: {type: "session.idle"}});
+await new Promise(resolve => setTimeout(resolve, 75));
+console.log("host alive");
+"""
+                proc = subprocess.run([node, "--input-type=module"], input=source + exercise,
+                                      env=isolated_env(td, {"AGENT_WATCHDOG_BIN": missing}),
+                                      text=True, capture_output=True, timeout=6)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "host alive")
+
     def test_opencode_refuses_unmanaged_overwrite(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -897,7 +934,7 @@ class TestLivenessProbeAndExternalSessions(unittest.TestCase):
                 mod.hook()
             self.assertEqual(spawned, [["--claude-session", sid]])
 
-    def test_agy_session_three_states_and_deregister_pending_notice(self):
+    def test_agy_session_three_states_and_deregister_pending_log(self):
         with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
             sid = "99998888-7777-6666-5555-444433332222"
             tpath = Path(td) / ".gemini/antigravity/brain" / sid / ".system_generated/logs/transcript_full.jsonl"
@@ -913,13 +950,16 @@ class TestLivenessProbeAndExternalSessions(unittest.TestCase):
                 fh.write(json.dumps({"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE"}) + "\n")
             self.assertEqual(mod.agy_session_state(sid)["status"], "idle")
 
-            # Deregistering a lease with undelivered queue items surfaces them in notification body
+            # Expiry records undelivered work in the local log without an OS notification.
             now = time.time()
             lease = self._make_lease(now)
             lease["queue"].append({"terminal": "term_a", "name": "worker-a", "at": now, "count": 1, "seqs": [1]})
             reg = {"version": 1, "leases": [lease]}
-            title, body, _ = mod.deregister(reg, lease, "expired", None)
-            self.assertIn("worker-a", body)
+            with mock.patch.object(mod, "log") as log:
+                self.assertEqual(mod.deregister(reg, lease, "expired", None), lease["id"])
+            log.assert_called_once()
+            self.assertIn("worker-a", log.call_args.args[0])
+            self.assertIn("expired", log.call_args.args[0])
             self.assertEqual(reg["leases"], [])
 
     def test_codex_audit_eight_edge_cases(self):
@@ -1599,6 +1639,13 @@ class TestMultiTerminalBackends(unittest.TestCase):
                                "tmux_server": "/tmp/tmux-501/default:4242"},
                 "queue": [{"terminal": "%1", "name": "worker-a", "at": time.time(), "count": 1, "kind": "turn_end"}],
             }
+            for prompt in ("› Ask Codex to do anything", "› Ask Codex anything...", "› Ask Codex anything…"):
+                self.assertEqual(mod.prompt_cursor_from_screen(dict(
+                    text=prompt, cursor_col=2, cursor_row=0, cursor_visible=True)), 2)
+            for draft in ("› Remember to fix later", "› Ask Codex to do anything extra",
+                          "› Ask Codex anything...\nsecond line", "❯ Type a message here", "> draft"):
+                self.assertIsNone(mod.prompt_cursor_from_screen(dict(
+                    text=draft, cursor_col=2, cursor_row=0, cursor_visible=True)))
             cases = [
                 ("copy-mode", {"text": "❯ ", "cursor_col": 2, "cursor_row": 0, "cursor_visible": True, "in_mode": True, "sync_panes": False, "dead": False}),
                 ("sync-panes", {"text": "❯ ", "cursor_col": 2, "cursor_row": 0, "cursor_visible": True, "in_mode": False, "sync_panes": True, "dead": False}),
@@ -1610,7 +1657,7 @@ class TestMultiTerminalBackends(unittest.TestCase):
                     sent_calls = []
                     with mock.patch.object(mod, "tmux_read_screen", return_value=screen), \
                             mock.patch.object(mod, "tmux", side_effect=lambda *a, **kw: sent_calls.append(a) or (0, "", "")):
-                        res = mod.deliver_batch([lease], topo, wait=False, notify_attention=False)
+                        res = mod.deliver_batch([lease], topo, wait=False)
                     self.assertEqual(res["t3"][0], "queued")
                     self.assertEqual(sent_calls, [])
 
@@ -1632,7 +1679,7 @@ class TestMultiTerminalBackends(unittest.TestCase):
             calls = []
             with mock.patch.object(mod, "tmux_read_screen", return_value=idle_screen), \
                     mock.patch.object(mod, "tmux", side_effect=lambda *a, **kw: calls.append(a) or (0, "", "")):
-                res = mod.deliver_batch([lease], topo, wait=False, notify_attention=False)
+                res = mod.deliver_batch([lease], topo, wait=False)
             self.assertEqual(res["t4"][0], "sent")
             self.assertEqual(len(calls), 2)
             self.assertEqual(calls[0][:4], ("send-keys", "-t", "%0", "-l"))
@@ -1641,15 +1688,67 @@ class TestMultiTerminalBackends(unittest.TestCase):
             # Text send fails -> queued for safe retry
             with mock.patch.object(mod, "tmux_read_screen", return_value=idle_screen), \
                     mock.patch.object(mod, "tmux", return_value=(1, "", "pane busy")):
-                res_fail = mod.deliver_batch([lease], topo, wait=False, notify_attention=False)
+                res_fail = mod.deliver_batch([lease], topo, wait=False)
             self.assertEqual(res_fail["t4"][0], "queued")
 
             # Text succeeds, Enter fails -> marked sent to avoid duplicate prompt paste
             seq = iter([(0, "", ""), (1, "", "transient enter error")])
             with mock.patch.object(mod, "tmux_read_screen", return_value=idle_screen), \
                     mock.patch.object(mod, "tmux", side_effect=lambda *a, **kw: next(seq)):
-                res_partial = mod.deliver_batch([lease], topo, wait=False, notify_attention=False)
+                res_partial = mod.deliver_batch([lease], topo, wait=False)
             self.assertEqual(res_partial["t4"][0], "sent")
+
+    def test_inbox_wait_in_order_same_timestamp_and_replay(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            try:
+                self.assertEqual(run_cli(td, "add", "--backend", "inbox", "--codex-session", sid).returncode, 0)
+                lease = mod.read_registry()["leases"][0]
+                lid, sup = lease["id"], lease["supervisor"]["terminal"]
+                with mod.registry(write=True) as reg:
+                    reg["leases"][0]["inbox_acked_at"] = 100
+                for at, text in [(99, "old"), (101, "error"), (101, "done")]:
+                    self.assertTrue(mod.append_inbox_event(sup, dict(at=at, text=text, leases=[lid])))
+                cmd = ["wait", "--id", lid, "--timeout", "1", "--json"]
+                for flags, expected in [([], "error"), (["--ack"], "error"), (["--ack"], "done")]:
+                    out = run_cli(td, *cmd, *flags)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertEqual(json.loads(out.stdout)["text"], expected)
+                self.assertEqual(run_cli(td, *cmd).returncode, 2)
+                for flags in [["--id", lid], ["--all"]]:
+                    self.assertTrue(mod.append_inbox_event(sup, dict(at=102, text="skip", leases=[lid])))
+                    self.assertEqual(run_cli(td, "ack", *flags).returncode, 0)
+                    self.assertTrue(mod.append_inbox_event(sup, dict(at=102, text="new", leases=[lid])))
+                    self.assertEqual(json.loads(run_cli(td, *cmd, "--ack").stdout)["text"], "new")
+            finally:
+                run_cli(td, "stop", "--all")
+
+    def test_inbox_concurrent_ack_and_partial_tail(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            try:
+                self.assertEqual(run_cli(td, "add", "--backend", "inbox", "--codex-session", sid).returncode, 0)
+                lease = mod.read_registry()["leases"][0]
+                lid, sup = lease["id"], lease["supervisor"]["terminal"]
+                for text in ["first", "second"]:
+                    self.assertTrue(mod.append_inbox_event(sup, dict(at=101, text=text, leases=[lid])))
+                cmd = ["wait", "--id", lid, "--timeout", "2", "--ack"]
+                with ThreadPoolExecutor(2) as pool:
+                    results = list(pool.map(lambda _: run_cli(td, *cmd), range(2)))
+                self.assertCountEqual([r.stdout.strip() for r in results], ["first", "second"])
+                p = mod.inbox_path(sup)
+                with p.open("a") as fh:
+                    fh.write("bad line\n" + json.dumps(dict(at=101, text="unrelated", leases=["other"])) + "\n")
+                start = p.stat().st_size
+                with p.open("a") as fh:
+                    fh.write(json.dumps(dict(at=101, text="later", leases=[lid])))
+                self.assertEqual(mod._scan_next_inbox_event(sup, lid, start, None), (None, start))
+                with p.open("a") as fh:
+                    fh.write("\n")
+                self.assertEqual(run_cli(td, *cmd).stdout.strip(), "later")
+            finally:
+                run_cli(td, "stop", "--all")
 
     def test_06_inbox_backend_end_to_end_add_worker_wait_ack_and_ttl(self):
         sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -1718,6 +1817,22 @@ class TestReliabilityAndSubtaskHardening(unittest.TestCase):
             "created_at": now, "last_activity": now, "ttl": 14400, "probe": 120, "stall": 1800,
             "queue": [], "last_event": {}, "seq": 0, "targets": {},
         }
+
+    def test_inbox_and_expiry_never_call_a_desktop_notifier(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            lease = self._make_lease(now, backend="inbox")
+            lease["queue"] = [dict(terminal="task", name="task", at=now, count=1, kind="turn_end")]
+            reg = {"leases": [lease]}
+            with mock.patch.dict(os.environ, {"AGENT_WATCHDOG_NO_OS_NOTIFY": ""}), \
+                    mock.patch.object(mod, "cmux") as cmux, mock.patch.object(mod.subprocess, "run") as external:
+                result = mod.deliver_batch([lease], None)
+                self.assertEqual(result[lease["id"]][0], "sent")
+                self.assertEqual(len(mod.read_inbox_events(lease["supervisor"]["terminal"])), 1)
+                mod.tick(reg, None, now + lease["ttl"] + 1)
+                self.assertEqual(reg["leases"], [])
+                cmux.assert_not_called()
+                external.assert_not_called()
 
     def test_01_completion_line_nfc_non_checkbox_and_long_grace_reset(self):
         import unicodedata
@@ -1794,6 +1909,70 @@ class TestReliabilityAndSubtaskHardening(unittest.TestCase):
                 "running 42 tests"
             )
             self.assertTrue(active_cmd["long_grace"])
+
+    def test_defer_early_background_hook_until_actual_completion(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            topo = sample_topo(mod)
+            import argparse
+            sid = "a1000000-2222-4111-8111-000000000001"
+            now = time.time()
+            topo.terms["term_a"]["extra"] = dict(agent="antigravity", agent_session_id=sid,
+                                                 last_output={"at_ms": int((now - 6) * 1000)})
+            screen = dict(cursor_row=2, cursor_col=2, cursor_visible=True, rows=30, cols=105)
+            target = dict(kind="terminal", id="term_a", tab_name="test")
+
+            def show(*footer):
+                screen["text"] = "\n".join(["Done.", "─" * 80, ">", "─" * 80, *footer, "cwd demo │ id " + sid])
+
+            mod.cmux = lambda *a, **kw: (0, json.dumps(screen), "")
+            mod.snapshot = lambda: topo
+            mod.supervisor_state = lambda *a, **kw: ("busy", "working")
+            done = "  ● Swarm(task)  Done · 46 posts · alt+s board · alt+x dismiss"
+            worker = "  ● Agent(worker: Swarm Worker (one))  Editing files · 11m43s"
+            for live in (worker, "  ● [20:24:49] git status... running", "CLI │ 运行 · 后台1"):
+                show(done, live)
+                self.assertEqual(mod.observe_target(topo, target, now)["status"], "working")
+            show(done)
+            self.assertEqual(mod.observe_target(topo, target, now)["status"], "idle")
+            self.assertFalse(mod.background_active([worker, ">", "──────", done], 1))
+            wait = "Waiting for a message that calls on you by name, or on @all posted after #7."
+            self.assertTrue(mod.agy_waiting(dict(type="GENERIC", content="Created At: t\nCompleted At: t\n" + wait)))
+            self.assertFalse(mod.agy_waiting(dict(type="PLANNER_RESPONSE", content=wait)))
+            lease = self._make_lease(now)
+            exact = self._make_lease(now, "L_external", "agy_session", sid, backend="inbox")
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [lease, exact]
+            args = argparse.Namespace(terminal="term_a", hook_harness="antigravity",
+                                      hook_session=sid, hook_turn="turn1", cwd="")
+
+            def emit():
+                try:
+                    mod.cmd_worker(args)
+                finally:
+                    signal.alarm(0)
+                return [x["seq"] for x in mod.read_registry()["leases"]]
+
+            show(done, worker)
+            self.assertEqual(emit(), [0, 0])
+            args.hook_turn = "another-early"
+            self.assertEqual(emit(), [0, 0])
+            args.hook_turn = "turn1"
+            state = mod.read_registry()["leases"][0]
+            self.assertTrue(state["targets"]["term_a"]["armed"])
+            show(done, worker.replace("11m43s", "42m19s"))
+            busy = mod.observe_target(topo, target, now + 3600)
+            self.assertEqual(mod.apply_target_observation(state, target, busy, now + 3600)[0], "stall")
+            show(done)
+            idle = mod.observe_target(topo, target, now + 3610)
+            self.assertIsNone(mod.apply_target_observation(state, target, idle, now + 3610))
+            self.assertEqual(mod.apply_target_observation(state, target, idle, now + 3620)[0], "missed_hook")
+            self.assertIsNone(mod.apply_target_observation(state, target, idle, now + 3630))
+            self.assertEqual(emit(), [1, 1])
+            self.assertEqual(emit(), [1, 1])
+            args.hook_turn = "another-early"
+            self.assertEqual(emit(), [1, 1])
+            args.hook_turn = "next"
+            self.assertEqual(emit(), [2, 2])
 
     def test_02_stall_fingerprint_dedupes_wider_viewport_and_preserves_screen_size(self):
         with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
@@ -2076,6 +2255,29 @@ class TestReliabilityAndSubtaskHardening(unittest.TestCase):
                 mod._strip_codex_recap_lines(["• Done.", "  ↳ Recap：中文摘要", "    中文折行"]),
                 ["• Done."],
             )
+
+    def test_preserve_fake_wait_files_and_nonregular_locks(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            root = mod.STATE
+            root.mkdir(parents=True, exist_ok=True)
+            regular = root / "wait-fade00000001.fifo"
+            regular.write_text("keep")
+            (root / "wait-fade00000001.lock").touch()
+            target = root / "control"
+            os.mkfifo(target)
+            link = root / "wait-fade00000002.fifo"
+            link.symlink_to(target)
+            (root / "wait-fade00000002.lock").touch()
+            fake_lock = root / "wait-fade00000003.lock"
+            os.mkfifo(fake_lock)
+            paired = root / "wait-fade00000003.fifo"
+            os.mkfifo(paired)
+            solo = root / "wait-fade00000004.fifo"
+            solo.symlink_to(target)
+            mod.cleanup_orphan_wait_files({'leases': []})
+            self.assertEqual(regular.read_text(), "keep")
+            self.assertTrue(link.is_symlink() and solo.is_symlink() and target.is_fifo())
+            self.assertTrue(fake_lock.is_fifo() and paired.is_fifo())
 
     def test_07_orphan_wait_fifo_and_lock_cleanup_preserves_active_and_locked(self):
         import fcntl

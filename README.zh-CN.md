@@ -73,8 +73,8 @@
 | 后端 | 适用终端 | 能力说明 |
 |---|---|---|
 | **`tmux`** | macOS/Linux 任意终端（Terminal.app、iTerm2、Ghostty、WezTerm、VS Code、SSH） | 通过 `$TMUX_PANE` 自动识别；支持 `--pane`、`--tab`（窗口多面板）、`--workspace`（会话）、只读 `capture-pane` 探活、草稿/复制模式/`synchronize-panes` 保守拦截与 `send-keys` 唤醒 |
-| **`cmux`** | `cmux 2.0+`（支持 `session current snapshot`） | 完整终端与原生对话标签监督、`End` 键草稿回读校验与 `cmux attention` 提醒 |
-| **`inbox`** | 任意普通终端（无需安装 `cmux` 或 `tmux`） | 配合 `--claude-session <uuid>` / `--codex-session <uuid>` / `--agy-session <uuid>`，唤醒事件写入 `$STATE/inbox/` 并触发系统通知，到期或停盯自动回收孤儿 `wait-*.fifo`/`.lock`，另一终端用 `agent-watchdog wait --ack` 阻塞接收 |
+| **`cmux`** | `cmux 2.0+`（支持 `session current snapshot`） | 可向终端和原生对话标签投递唤醒，先验草稿。原终端反馈须单独开启 |
+| **`inbox`** | 任意普通终端（无需安装 `cmux` 或 `tmux`） | 配合 `--claude-session <uuid>` / `--codex-session <uuid>` / `--agy-session <uuid>`，唤醒事件写入 `$STATE/inbox/`，不弹系统通知，到期或停盯自动回收孤儿 `wait-*.fifo`/`.lock`，另一终端用 `agent-watchdog wait --ack` 阻塞接收 |
 
 ### 1. 安装 CLI
 
@@ -117,7 +117,7 @@ agent-watchdog add --workspace "release-prep"
 # 在任意普通终端中（无需 cmux/tmux，inbox + wait/ack 模式）
 agent-watchdog add --backend inbox --claude-session "11112222-3333-4444-5555-666677778888" --name "ide-fix"
 agent-watchdog add --backend inbox --codex-session "33334444-5555-6666-7777-88889999aaaa" --name "codex-fix"
-agent-watchdog wait --ack                       # 阻塞等待完工/断连/停滞唤醒
+agent-watchdog wait --ack                       # 等待并只确认一条线索
 
 # 盯守外部 Antigravity 桌面 App / IDE 会话（cmux / tmux / inbox 均支持）
 agent-watchdog add --agy-session "12345678-1234-1234-1234-123456789abc" --name "release-check"
@@ -133,11 +133,25 @@ agent-watchdog stop
 > [!TIP]
 > 设置 `export AGENT_WATCHDOG_LANG=zh` 可启用中文唤醒线索（`【监军唤醒】...`）。
 
+### 给 cmux 原终端发一次合并意见
+
+日常交稿、待验排队和租约到期只留给监军处理。遇到监军不能自行恢复的阻塞、返修次数到上限或确实需要用户决定的事项，再明确告知用户该做什么。
+
+租约默认只读。用户希望把核实的问题发回原终端时，在身份可核实的 cmux 监军终端上，为标签或工作区显式开启回信。用登记时返回的租约编号，核对目标终端编号和完整会话 UUID。
+
+```bash
+agent-watchdog add --backend cmux --tab "$TAB" --allow-reply
+agent-watchdog cmux-reply --id "$ID" --target "$TERM_ID" --session "$TARGET_UUID"
+agent-watchdog cmux-reply --id "$ID" --target "$TERM_ID" --session "$TARGET_UUID" --turn "$TURN" < "$DRAFT"
+```
+
+第二条命令只检查。确认仍是刚验过的交付后，把本次令牌填入 `TURN`，从标准输入交一份简短合并意见。使用 UTF-8，最多 3,500 字节，换行会合并为空格。会话、范围或轮次改变，仍在工作、有草稿或身份不明时，禁止发送。在原会话输入中核对编号后才算送达，回执不明不重发。下一次唤醒再验实际交付。续登时去掉 `--allow-reply` 即可撤权。原生对话标签、`tmux` 和 `inbox` 沿用原唤醒流程。
+
 ## 支持的工具与预设矩阵
 
 在临时 cmux 工作区中，用模拟终端和日志回放核对了断连、忙时排队、空闲补送、迟到钩子与跨轮漏报。未主动切断实际模型连接。
 
-本公开仓库的全部 6 端适配器与三套终端后端（`cmux` / `tmux` / `inbox`）均已通过 **52 项全隔离单元/回归测试**（临时 `HOME`、封闭模拟 `cmux`/`tmux`、Python 3.9 与 3.12+、含空格路径实跑、兄弟钩子防误删、`tmux` 多面板与草稿/复制模式防护、普通终端 `inbox` `wait`/`ack`、完成行与缩放去重探活、子代理与嵌套 CLI 调用链过滤及有界轮次去重、复用终端 Antigravity 会话核对、Codex `↳ Recap:` 静置防护、孤儿 `wait-*.fifo`/`.lock` 自动清理、长寿 `timer` 磁盘更新感知及外部 `--claude-session` / `--codex-session` / `--agy-session` 状态机）。为避免把私有原版历史实测与独立公开版混淆，下表如实区分来源与公开版当前测试范围：
+[隔离回归测试](tests/)覆盖 6 端适配器和三套终端后端（`cmux` / `tmux` / `inbox`）（临时 `HOME`、封闭模拟 `cmux`/`tmux`、Python 3.9 与 3.12+、含空格路径实跑、兄弟钩子防误删、`tmux` 多面板与草稿/复制模式防护、普通终端 `inbox` `wait`/`ack`、完成行与缩放去重探活、子代理与嵌套 CLI 调用链过滤及有界轮次去重、复用终端 Antigravity 会话核对、Codex `↳ Recap:` 静置防护、孤儿 `wait-*.fifo`/`.lock` 自动清理、长寿 `timer` 磁盘更新感知及外部 `--claude-session` / `--codex-session` / `--agy-session` 状态机）。为避免把私有原版历史实测与独立公开版混淆，下表如实区分来源与公开版当前测试范围：
 
 | 工具 | 适配器 ID | 配置文件 | 钩子事件 | 公开版验证状态与边界 |
 |---|---|---|---|---|
@@ -183,8 +197,9 @@ agent-watchdog stop
 | `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | 核对目标范围（默认 `auto`）的钩子状态、`cmux`/`tmux`/`inbox` 后端就绪情况、当前租约数与长寿 `timer` 磁盘脚本一致性 |
 | `agent-watchdog add --pane <ID> \| --tab <目标> \| --workspace <目标> \| --claude-session <UUID> \| --codex-session <UUID> \| --agy-session <UUID>` | 登记或续期租约（支持 `--backend`、`--ttl`、`--probe`、`--stall`、`--supervisor`、`--name`） |
 | `agent-watchdog list [--json]` | 执行到期/关闭检查并列出租约、待验队列、`timer` 过期状态与上次唤醒 |
-| `agent-watchdog wait [--id <租约>] [--timeout <秒>] [--ack] [--json]` | 阻塞等待 `inbox` 唤醒事件（超时返回退出码 `2`） |
-| `agent-watchdog ack (--id <租约> \| --all)` | 确认已收到的 `inbox` 唤醒事件 |
+| `agent-watchdog cmux-reply --id <租约> --target <终端> --session <UUID> [--turn <令牌>]` | 检查已开启 `--allow-reply` 的 cmux 原终端，带令牌时从标准输入提交一次合并意见 |
+| `agent-watchdog wait [--id <租约>] [--timeout <秒>] [--ack] [--json]` | 按写入顺序读本租约最早一条未确认线索。省略 `--ack` 可重复读取，超时退出码为 `2` |
+| `agent-watchdog ack (--id <租约> \| --all)` | 一次确认指定租约或全部租约当前的所有待收线索 |
 | `agent-watchdog stop [--id <租约> \| --all]` | 注销租约并回收孤儿 `wait-*.fifo`/`.lock` 文件（不按 PID 盲杀，避免误伤复用 PID 的进程） |
 | `agent-watchdog tick` | 仅执行到期、范围关闭与孤儿 wait 文件清理检查 |
 | `agent-watchdog version` | 显示版本号 |

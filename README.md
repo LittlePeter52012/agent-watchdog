@@ -73,8 +73,8 @@ Making that two-AI review loop reliable in practice usually breaks in three plac
 | Backend | Works in | What you get |
 |---|---|---|
 | **`tmux`** | Any macOS/Linux terminal (Terminal.app, iTerm2, Ghostty, WezTerm, VS Code, SSH) | Auto-detected via `$TMUX_PANE`; supports `--pane`, `--tab` (window), `--workspace` (session), read-only `capture-pane` probing, conservative draft/copy-mode/`synchronize-panes` guard, and `send-keys` wakeup |
-| **`cmux`** | `cmux 2.0+` (`cmux-tui` with `session current snapshot`) | Full terminal & native conversation tab supervision, `End`-key draft verification, and `cmux attention` |
-| **`inbox`** | Any plain terminal (zero multiplexer required) | Works with `--claude-session <uuid>` / `--codex-session <uuid>` / `--agy-session <uuid>`, writes wake cues to `$STATE/inbox/` + optional OS notification, cleans up orphan `wait-*.fifo`/`.lock` files on expiry/stop, and pairs with `agent-watchdog wait --ack` |
+| **`cmux`** | `cmux 2.0+` (`cmux-tui` with `session current snapshot`) | Terminal and native conversation wakeups with draft checks. Verified terminal-to-terminal review is opt-in. |
+| **`inbox`** | Any plain terminal (zero multiplexer required) | Works with `--claude-session <uuid>` / `--codex-session <uuid>` / `--agy-session <uuid>`, writes wake cues to `$STATE/inbox/` without desktop alerts, cleans up orphan `wait-*.fifo`/`.lock` files on expiry/stop, and pairs with `agent-watchdog wait --ack` |
 
 ### 1. Install the CLI
 
@@ -117,7 +117,7 @@ agent-watchdog add --workspace "release-prep"
 # In any plain terminal (zero multiplexer required — inbox + wait/ack)
 agent-watchdog add --backend inbox --claude-session "11112222-3333-4444-5555-666677778888" --name "ide-fix"
 agent-watchdog add --backend inbox --codex-session "33334444-5555-6666-7777-88889999aaaa" --name "codex-fix"
-agent-watchdog wait --ack                       # blocks until turn end / disconnect / stall
+agent-watchdog wait --ack                       # wait for and acknowledge one cue
 
 # External Antigravity App / IDE session (works with cmux, tmux, or inbox)
 agent-watchdog add --agy-session "12345678-1234-1234-1234-123456789abc" --name "release-check"
@@ -130,11 +130,25 @@ agent-watchdog list
 agent-watchdog stop
 ```
 
+### Send one verified correction to a cmux terminal
+
+Routine completions, queued wakeups and lease expiry stay with the supervisor. Reserve requests for human attention for decisions the supervisor cannot make or recover from on its own.
+
+Leases are read-only by default. If the user wants the supervisor to return verified defects to the original terminal, enable replies explicitly on a `cmux` tab or workspace lease. The supervisor must run in a cmux terminal with a verifiable session. Use the returned lease ID, target terminal ID and full session UUID.
+
+```bash
+agent-watchdog add --backend cmux --tab "$TAB" --allow-reply
+agent-watchdog cmux-reply --id "$ID" --target "$TERM_ID" --session "$TARGET_UUID"
+agent-watchdog cmux-reply --id "$ID" --target "$TERM_ID" --session "$TARGET_UUID" --turn "$TURN" < "$DRAFT"
+```
+
+The second command only inspects the target. Check that this is still the turn you reviewed before using its token as `TURN`. Send a short UTF-8 review from stdin (up to 3,500 bytes). Line breaks are folded into a single message. Changes in session, scope or turn, ongoing work, drafts and uncertain identity block delivery. Confirm the receipt ID in the original session's input before counting the reply. Never retry an ambiguous submission. Review the next deliverable when the supervisor wakes. Renew without `--allow-reply` to disable replies. Native conversation tabs, `tmux` and `inbox` keep their existing wakeup paths.
+
 ## Supported agent tools & presets
 
 A temporary cmux workspace also exercised disconnects, queued delivery, late hooks and consecutive turns with simulated terminal output and transcript fixtures. Live model connections were left intact.
 
-All six adapters and three transport backends (`cmux`, `tmux`, `inbox`) in this public package are verified by **52 isolated unit/regression tests** (temporary `HOME`, isolated mocked `cmux`/`tmux`, Python 3.9 & 3.12+, including paths with spaces, sibling-hook preservation, multi-pane `tmux` routing & draft/copy-mode guards, plain-terminal `inbox` `wait`/`ack`, completion-line & resize-safe stall probing, subagent/nested CLI call-chain filtering & bounded turn dedupe, reused-terminal Antigravity session verification, Codex `↳ Recap:` idle guard, orphan `wait-*.fifo`/`.lock` cleanup, long-lived timer script-mtime drift reporting, and external `--claude-session` / `--codex-session` / `--agy-session` state machines). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
+The [isolated regression suite](tests/) covers six adapters and three transports (`cmux`, `tmux`, `inbox`) (temporary `HOME`, isolated mocked `cmux`/`tmux`, Python 3.9 & 3.12+, including paths with spaces, sibling-hook preservation, multi-pane `tmux` routing & draft/copy-mode guards, plain-terminal `inbox` `wait`/`ack`, completion-line & resize-safe stall probing, subagent/nested CLI call-chain filtering & bounded turn dedupe, reused-terminal Antigravity session verification, Codex `↳ Recap:` idle guard, orphan `wait-*.fifo`/`.lock` cleanup, long-lived timer script-mtime drift reporting, and external `--claude-session` / `--codex-session` / `--agy-session` state machines). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
 
 | Tool | Adapter ID | Config target | Hook event | Public verification & boundary |
 |---|---|---|---|---|
@@ -183,8 +197,9 @@ You can migrate the **Watchdog Supervisor** workflow (read-only verification, tw
 | `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | Verify hook installation for the selected scope (defaults to `auto`), `cmux`/`tmux`/`inbox` readiness, active leases, and whether any running timer predates the script on disk |
 | `agent-watchdog add --pane <id> \| --tab <target> \| --workspace <target> \| --claude-session <uuid> \| --codex-session <uuid> \| --agy-session <uuid>` | Register or renew a supervision lease (`--backend`, `--ttl`, `--probe`, `--stall`, `--supervisor`, `--name`) |
 | `agent-watchdog list [--json]` | Run expiry/closure checks and list active leases, pending queues, timer staleness, and last wake |
-| `agent-watchdog wait [--id <lease>] [--timeout <sec>] [--ack] [--json]` | Block until an `inbox` wake event arrives (exits `2` on timeout) |
-| `agent-watchdog ack (--id <lease> \| --all)` | Acknowledge pending `inbox` wake events |
+| `agent-watchdog cmux-reply --id <lease> --target <terminal> --session <uuid> [--turn <token>]` | Check a cmux terminal or submit one review from stdin on a lease with `--allow-reply` |
+| `agent-watchdog wait [--id <lease>] [--timeout <sec>] [--ack] [--json]` | Read the oldest unconfirmed event for the lease. Without `--ack`, the next call returns it again. Timeout exits `2` |
+| `agent-watchdog ack (--id <lease> \| --all)` | Acknowledge all events currently pending for one lease or all leases |
 | `agent-watchdog stop [--id <lease> \| --all]` | Deregister lease(s) and clean up orphan `wait-*.fifo`/`.lock` files without killing unrelated PIDs |
 | `agent-watchdog tick` | Run expiry, scope-closure, and orphan wait-file cleanup checks only |
 | `agent-watchdog version` | Print CLI version |

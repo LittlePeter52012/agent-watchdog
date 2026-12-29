@@ -2,6 +2,25 @@
 
 All notable changes to `agent-watchdog` are documented here.
 
+## [0.4.0] - 2026-12-30
+
+### Added
+- Watch an external Codex session by full UUID, including sessions running in cmux.
+- Allow an authorized cmux supervisor terminal to return one review per verified turn with `--allow-reply` and `cmux-reply`. Leases remain read-only by default.
+
+### Changed
+- Keep routine wakeups, queued deliveries and lease expiry in the supervisor channel without desktop alerts.
+- Show when a running lease timer predates an on-disk update.
+
+### Fixed
+- Deliver completion events to both a matching tab and an exact session lease. Ignore nested tasks, stale session identities and replayed turns.
+- Distinguish active background work from an idle prompt and ignore recap and resize noise.
+- Return the oldest unacknowledged inbox event and advance only the selected lease, including concurrent readers and events with equal timestamps.
+- Keep drafts intact when the cursor is at the start of a message. Suppress late replays of background hooks.
+- Preserve unrelated files and locked waiters during orphan cleanup.
+- Route Cursor stop notifications without a transcript and identify Gemini CLI events separately from Antigravity.
+- Keep the OpenCode host running when a removed hook executable cannot be started.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

@@ -14,6 +14,8 @@ export const AgentWatchdogPlugin = async () => {
           stdio: ["ignore", "ignore", "ignore"],
           detached: true,
         });
+        // A missing executable is reported asynchronously, outside the try block.
+        child.once("error", () => {});
         child.unref();
       } catch {
         // Never disrupt OpenCode on hook failure.
