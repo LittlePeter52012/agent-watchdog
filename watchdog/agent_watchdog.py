@@ -84,102 +84,352 @@ def current_session():
             or os.environ.get("ACPMUX_SESSION_ID"))
 
 
-def hook():
-    term = os.environ.get("CMUX_TUI_TERMINAL_ID")
-    if term:
-        read_stdin()  # Drain stdin so upstream writers never block on a closed pipe.
-        args = ["--terminal", term]
-    else:
-        tmux_pane = (os.environ.get("TMUX_PANE") or "").strip()
-        raw = read_stdin(first_wait=0.05 if tmux_pane else 0.2)
-        try:
-            data = json.loads(raw.decode("utf-8", "replace"))
-        except Exception:
-            data = None
-        agent_session = current_session()
-        args = None
-        if agent_session:
-            env_harness = (os.environ.get("CMUX_AGENT_HARNESS") or "").lower()
-            hook_harness = ""
-            if isinstance(data, dict):
-                transcript = str(data.get("transcript_path") or "")
-                if "/.codex/sessions/" in transcript:
-                    hook_harness = "codex"
-                elif "/.claude/" in transcript:
-                    hook_harness = "claude"
-                elif (data.get("conversationId") or data.get("conversation_id")) and not transcript:
-                    hook_harness = "antigravity"
-            if env_harness and hook_harness and env_harness != hook_harness:
-                if hook_harness != "codex":
-                    return
+def ide_host():
+    """Return True when running inside an IDE host that may inherit launcher cmux env vars."""
+    return (os.environ.get("TERM_PROGRAM") == "vscode" or
+            (os.environ.get("VSCODE_PID") and is_uuid(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))))
+
+
+def normalize_harness(name):
+    if not isinstance(name, str):
+        return ""
+    low = name.strip().lower()
+    if low in ("claude", "claude-code"):
+        return "claude"
+    if low == "codex":
+        return "codex"
+    if low in ("agy", "antigravity"):
+        return "antigravity"
+    if low in ("gemini", "cursor", "opencode"):
+        return low
+    return ""
+
+
+def _split_cmd(cmd):
+    if not isinstance(cmd, str) or not cmd.strip():
+        return []
+    try:
+        import shlex
+        return shlex.split(cmd)
+    except Exception:
+        return cmd.split()
+
+
+def _unwrap_argv(argv):
+    """Strip env / shell / python / node interpreter wrappers to inspect the underlying command."""
+    cur = list(argv)
+    for _ in range(4):
+        if not cur:
+            return []
+        base0 = os.path.basename(cur[0]).lower()
+        if base0 == "env":
+            i = 1
+            while i < len(cur) and (cur[i].startswith("-") or "=" in cur[i]):
+                i += 1
+            cur = cur[i:]
+            continue
+        if base0 in ("sh", "bash", "zsh", "dash", "node") or base0.startswith("python"):
+            i = 1
+            stop_opts = {"-c", "-m", "-e", "--eval", "--"}
+            val_opts = {"-W", "-X", "-r", "--require", "-o"}
+            while i < len(cur):
+                tok = cur[i]
+                if tok in stop_opts:
+                    return cur
+                if tok.startswith("-"):
+                    i += 2 if tok in val_opts else 1
+                    continue
+                cur = cur[i:]
+                break
             else:
-                args = ["--agent-session", agent_session]
-                session_name = os.environ.get("ACPMUX_SESSION_NAME") or ""
-                if session_name:
-                    args += ["--session-name", session_name]
-        if args is None and tmux_pane:
-            args = ["--tmux-pane", tmux_pane]
-            raw_tmux = (os.environ.get("TMUX") or "").strip()
-            if raw_tmux:
-                parts = raw_tmux.split(",")
-                if len(parts) >= 2:
-                    args += ["--tmux-server", "%s:%s" % (parts[0], parts[1])]
-            if isinstance(data, dict):
-                session = data.get("session_id")
-                transcript = str(data.get("transcript_path") or "")
-                if (isinstance(session, str) and is_uuid(session.strip())
-                        and "/.claude/" in transcript
-                        and str(data.get("hook_event_name") or data.get("hookEventName") or "") == "Stop"):
-                    args += ["--claude-session", session.strip().lower()]
-                else:
-                    raw_conv = data.get("conversationId") or data.get("conversation_id")
-                    data_conv = raw_conv.strip().lower() if isinstance(raw_conv, str) else ""
-                    if data_conv and is_uuid(data_conv) and not transcript:
-                        args += ["--agy-session", data_conv]
-        if args is None:
-            # External hooks without cmux/tmux terminal env vars:
-            # 1) Codex app-server daemon (identified via /.codex/sessions/)
-            # 2) External Claude Code session (e.g. Antigravity IDE / VS Code / standalone terminal)
-            # 3) External Antigravity APP / IDE / standalone CLI session
-            if isinstance(data, dict):
-                session = data.get("session_id")
-                transcript = data.get("transcript_path")
-                if isinstance(session, str) and session and "/.codex/sessions/" in str(transcript):
-                    args = ["--codex-session", session, "--cwd", str(data.get("cwd") or "")]
-                elif (isinstance(session, str) and is_uuid(session.strip())
-                      and "/.claude/" in str(transcript)
-                      and str(data.get("hook_event_name") or data.get("hookEventName") or "") == "Stop"):
-                    args = ["--claude-session", session.strip().lower()]
-            if args is None:
-                if not isinstance(data, dict) or data.get("transcript_path"):
-                    return
-                if data.get("session_id") and not (data.get("conversationId") or data.get("conversation_id")):
-                    return
-                env_conv = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip().lower()
-                raw_conv = data.get("conversationId") or data.get("conversation_id")
-                data_conv = raw_conv.strip().lower() if isinstance(raw_conv, str) else ""
-                tpath = str(data.get("transcriptPath") or "")
-                apath = str(data.get("artifactDirectoryPath") or "")
-                ev = str(data.get("hookEventName") or data.get("hook_event_name") or "")
-                is_agy = bool(data_conv) and (
-                    "/.gemini/antigravity" in tpath
-                    or "/.gemini/antigravity" in apath
-                    or ev in ("Stop", "turn-completion")
-                    or (bool(env_conv) and env_conv == data_conv)
-                )
-                if not is_agy or not is_uuid(data_conv):
-                    return
-                args = ["--agy-session", data_conv]
+                return cur
+            continue
+        break
+    return cur
+
+
+def _agent_cmd_info(argv):
+    argv = _unwrap_argv(argv)
+    if not argv:
+        return None
+    tok0 = argv[0]
+    base0 = os.path.basename(tok0).lower()
+    rest = argv[1:]
+    if base0 == "claude" or "/.local/share/claude/versions/" in tok0 or "/anthropic.claude-code-" in tok0:
+        non_interactive = False
+        for tok in rest:
+            if tok == "--":
+                break
+            if tok in ("-p", "--print"):
+                non_interactive = True
+                break
+        return ("claude", non_interactive)
+    if base0 == "codex":
+        if "app-server" in rest[:6]:
+            return None
+        non_interactive = False
+        val_opts = {"-m", "-c", "-C", "-s", "-p", "-a", "-i", "-o",
+                    "--model", "--config", "--cd", "--sandbox", "--profile",
+                    "--ask-for-approval", "--image", "--output-last-message",
+                    "--add-dir", "--enable", "--disable"}
+        j = 0
+        while j < len(rest):
+            tok = rest[j]
+            if tok == "--":
+                break
+            if tok in val_opts:
+                j += 2
+                continue
+            if tok.startswith("-"):
+                j += 1
+                continue
+            non_interactive = (tok == "exec")
+            break
+        return ("codex", non_interactive)
+    if base0 == "agy":
+        if rest and rest[0] == "remote-control":
+            return None
+        non_interactive = False
+        for tok in rest:
+            if tok == "--":
+                break
+            if tok in ("-p", "--print"):
+                non_interactive = True
+                break
+        return ("antigravity", non_interactive)
+    if base0 == "gemini":
+        non_interactive = False
+        for tok in rest:
+            if tok == "--":
+                break
+            if tok in ("-p", "--prompt"):
+                non_interactive = True
+                break
+        return ("gemini", non_interactive)
+    return None
+
+
+def classify_call_chain(commands):
+    """Classify whether the process ancestry belongs to a non-interactive or nested CLI subtask."""
+    agents = []
+    for cmd in commands or ():
+        argv = _split_cmd(cmd)
+        if not argv:
+            continue
+        unwrapped = _unwrap_argv(argv)
+        if unwrapped and os.path.basename(unwrapped[0]).lower() == "agent_watchdog.py":
+            continue
+        if "agent_watchdog.py hook" in str(cmd) and os.path.basename(argv[0]).lower() in ("sh", "bash", "zsh", "dash"):
+            continue
+        info = _agent_cmd_info(argv)
+        if info is not None:
+            agents.append(info)
+    if agents and agents[0][1]:
+        return "non-interactive:%s" % agents[0][0]
+    if len(agents) >= 2:
+        return "nested-agent"
+    return ""
+
+
+def _walk_ancestry(start_pid=None, max_depth=16):
+    """Read-only walk of the current process ancestor command lines (up to max_depth)."""
+    import subprocess
+    pid = os.getppid() if start_pid is None else start_pid
+    commands = []
+    seen = set()
+    for _ in range(max_depth):
+        if not pid or pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        try:
+            done = subprocess.run(
+                ["/bin/ps", "-p", str(pid), "-o", "ppid=,command="],
+                capture_output=True, text=True, timeout=0.3,
+            )
+        except Exception:
+            break
+        row = done.stdout.strip()
+        if not row:
+            break
+        parts = row.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            break
+        ppid = int(parts[0])
+        commands.append(parts[1])
+        if ppid == pid:
+            break
+        pid = ppid
+    return commands
+
+
+def detect_subtask_call_chain():
+    if os.environ.get("AGENT_WATCHDOG_SUBTASK") == "1":
+        return "subtask-env"
+    return classify_call_chain(_walk_ancestry())
+
+
+def parse_hook_payload(data):
+    """Pure parser for turn-completion hook payloads across Claude Code, Codex, and Antigravity."""
+    out = {
+        "harness": "",
+        "session_id": "",
+        "codex_raw_session": "",
+        "turn_id": "",
+        "cwd": "",
+        "event": "",
+        "is_subagent": False,
+        "is_agy": False,
+    }
+    if not isinstance(data, dict):
+        return out
+    ev = str(data.get("hook_event_name") or data.get("hookEventName") or "")
+    transcript = str(data.get("transcript_path") or "")
+    session = data.get("session_id")
+    raw_conv = data.get("conversationId") or data.get("conversation_id")
+    data_conv = raw_conv.strip().lower() if isinstance(raw_conv, str) else ""
+    raw_root = data.get("rootConversationId") or data.get("root_conversation_id")
+    root_conv = raw_root.strip().lower() if isinstance(raw_root, str) else ""
+    out["event"] = ev
+    out["cwd"] = str(data.get("cwd") or "")
+    if (ev == "SubagentStop"
+            or bool(data.get("agent_id") or data.get("parent_thread_id") or data.get("is_subagent"))
+            or bool(root_conv and data_conv and root_conv != data_conv)):
+        out["is_subagent"] = True
+    if "/.codex/sessions/" in transcript:
+        out["harness"] = "codex"
+        if isinstance(session, str) and session.strip():
+            out["codex_raw_session"] = session.strip()
+            out["session_id"] = session.strip().lower()
+        out["turn_id"] = str(data.get("turn_id") or "").strip()
+    elif "/.claude/" in transcript:
+        out["harness"] = "claude"
+        if isinstance(session, str) and session.strip():
+            out["session_id"] = session.strip().lower()
+        out["turn_id"] = str(data.get("prompt_id") or "").strip()
+    elif data_conv and not transcript:
+        out["harness"] = "antigravity"
+        out["session_id"] = data_conv
+        raw_turn = (data.get("turnId") or data.get("turn_id")
+                    or data.get("stepIndex") or data.get("step_index") or "")
+        out["turn_id"] = str(raw_turn).strip() if raw_turn != "" else ""
+        tpath = str(data.get("transcriptPath") or "")
+        apath = str(data.get("artifactDirectoryPath") or "")
+        out["is_agy"] = (
+            "/.gemini/antigravity" in tpath
+            or "/.gemini/antigravity" in apath
+            or ev in ("Stop", "turn-completion")
+        )
+    return out
+
+
+def hook():
+    raw_term = None if ide_host() else os.environ.get("CMUX_TUI_TERMINAL_ID")
+    raw_tmux = (os.environ.get("TMUX_PANE") or "").strip()
+    raw = read_stdin(first_wait=0.05 if (raw_term or raw_tmux) else 0.2)
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        data = None
+    info = parse_hook_payload(data)
+    if info["is_subagent"]:
+        return
     try:
         with open(REGISTRY_FILE) as fh:
             reg_text = fh.read()
         if '"leases": []' in reg_text:
             return
-        if args[0] == "--agy-session" and (args[1] not in reg_text or '"agy_session"' not in reg_text):
-            return
-        if args[0] == "--claude-session" and (args[1] not in reg_text or '"claude_session"' not in reg_text):
-            return
     except OSError:
+        return
+
+    term = raw_term
+    tmux_pane = raw_tmux
+    agent_session = None if ide_host() else current_session()
+    env_conv = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip().lower()
+    subtask_reason = ""
+    if term or tmux_pane or agent_session or env_conv:
+        subtask_reason = detect_subtask_call_chain()
+    if subtask_reason:
+        # Subtasks (non-interactive -p/exec, nested CLIs, or AGENT_WATCHDOG_SUBTASK=1)
+        # must never impersonate a parent terminal/pane/conversation via inherited env vars;
+        # only explicit external session UUID leases remain eligible.
+        term = None
+        tmux_pane = ""
+        agent_session = None
+
+    args = None
+    if term:
+        args = ["--terminal", term]
+        if info["harness"]:
+            args += ["--hook-harness", info["harness"]]
+        if info["session_id"]:
+            args += ["--hook-session", info["session_id"]]
+        if info["turn_id"]:
+            args += ["--hook-turn", info["turn_id"]]
+        if info["cwd"]:
+            args += ["--cwd", info["cwd"]]
+    elif agent_session:
+        env_harness = normalize_harness(os.environ.get("CMUX_AGENT_HARNESS") or "")
+        hook_harness = info["harness"]
+        if env_harness and hook_harness and env_harness != hook_harness:
+            if hook_harness != "codex":
+                return
+        else:
+            args = ["--agent-session", agent_session]
+            session_name = os.environ.get("ACPMUX_SESSION_NAME") or ""
+            if session_name:
+                args += ["--session-name", session_name]
+            if info["turn_id"]:
+                args += ["--hook-turn", info["turn_id"]]
+    if args is None and tmux_pane:
+        args = ["--tmux-pane", tmux_pane]
+        tmux_env = (os.environ.get("TMUX") or "").strip()
+        if tmux_env:
+            parts = tmux_env.split(",")
+            if len(parts) >= 2:
+                args += ["--tmux-server", "%s:%s" % (parts[0], parts[1])]
+        if info["harness"]:
+            args += ["--hook-harness", info["harness"]]
+        if info["session_id"]:
+            args += ["--hook-session", info["session_id"]]
+        if info["turn_id"]:
+            args += ["--hook-turn", info["turn_id"]]
+        if info["harness"] == "claude" and is_uuid(info["session_id"]) and info["event"] == "Stop":
+            args += ["--claude-session", info["session_id"]]
+        elif info["harness"] == "codex" and info["codex_raw_session"]:
+            args += ["--codex-session", info["codex_raw_session"], "--cwd", info["cwd"]]
+        elif info["harness"] == "antigravity" and is_uuid(info["session_id"]):
+            args += ["--agy-session", info["session_id"]]
+    if args is None:
+        # External hooks without cmux/tmux terminal env vars (or with inherited vars stripped):
+        # 1) Codex (app-server or explicit external codex_session; subtasks enforce --exact-session-only)
+        # 2) External Claude Code session (identified via /.claude/ + full UUID + Stop)
+        # 3) External Antigravity APP / IDE / standalone CLI session
+        if info["harness"] == "codex" and info["codex_raw_session"]:
+            if subtask_reason:
+                sid_low = info["session_id"]
+                if not is_uuid(sid_low) or sid_low not in reg_text or '"codex_session"' not in reg_text:
+                    return
+                args = ["--codex-session", info["codex_raw_session"], "--cwd", info["cwd"], "--exact-session-only"]
+            else:
+                args = ["--codex-session", info["codex_raw_session"], "--cwd", info["cwd"]]
+            if info["turn_id"]:
+                args += ["--hook-turn", info["turn_id"]]
+        elif info["harness"] == "claude" and is_uuid(info["session_id"]) and info["event"] == "Stop":
+            args = ["--claude-session", info["session_id"]]
+            if info["turn_id"]:
+                args += ["--hook-turn", info["turn_id"]]
+        elif info["harness"] == "antigravity" and is_uuid(info["session_id"]):
+            is_agy = info["is_agy"] or (not subtask_reason and bool(env_conv) and env_conv == info["session_id"])
+            if not is_agy:
+                return
+            args = ["--agy-session", info["session_id"]]
+            if info["turn_id"]:
+                args += ["--hook-turn", info["turn_id"]]
+        else:
+            return
+    if args[0] == "--agy-session" and (args[1] not in reg_text or '"agy_session"' not in reg_text):
+        return
+    if args[0] == "--claude-session" and (args[1] not in reg_text or '"claude_session"' not in reg_text):
         return
     hook_spawn(args)
 
@@ -237,13 +487,14 @@ DEFAULT_PROBE = 120
 DEFAULT_STALL = 1800
 EXTENDED_STALL_MIN = 5400
 LATE_HOOK_GRACE = 180
+MAX_RECENT_TURNS = 16
 WORKER_SECONDS = 25
 DEDUPE_SECONDS = 2.0
 PROMPT_MARKS = "❯›>"
 SEPARATORS = set("─━═")
 VALID_EVENT_KINDS = ("turn_end", "error", "missed_hook", "stall")
 VALID_BACKENDS = ("cmux", "tmux", "inbox")
-VALID_SCOPE_KINDS = ("tab", "workspace", "pane", "agy_session", "claude_session")
+VALID_SCOPE_KINDS = ("tab", "workspace", "pane", "agy_session", "claude_session", "codex_session")
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 SPINNER_CHARS_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒◴◷◶◵⣾⣽⣻⢿⡿⣟⣯⣷✶✳✢✽✻]+")
@@ -255,12 +506,53 @@ STATUS_BAR_RE = re.compile(
     r"(?:Context\s+\d+%\s+used|←\s*for\s+agents|ctx\s+[█░]+|^\s*cwd\s+~?/|^\s*\d+\s+warnings?\b|^\s*└\s*Tip:)",
     re.IGNORECASE,
 )
-ACTIVE_SPINNER_RE = re.compile(
-    r"(?:(?:esc|ctrl\+c)\s+to\s+interrupt|compacting\s+context|working\s*\(\s*\d|thinking\s*\(\s*\d|^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷✶✳✢✽✻]\s+\S)",
+CODEX_RECAP_RE = re.compile(r"^(\s*)↳\s*Recap\s*[:：]", re.IGNORECASE)
+_RECAP_CONT_STOP_RE = re.compile(
+    r"^\s*(?:[•●⏺◦■⚠❯›>⎿└├│─━═↳✕✖❌#]|[-*+]\s|\d+[.)]\s|" + SPINNER_CHARS_RE.pattern + r")"
+)
+_SPINNER_GLYPHS = SPINNER_CHARS_RE.pattern
+_BRAILLE_GLYPHS = r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]+"
+_NON_CHECKBOX = r"(?!\s|[✓✔✕✖✗✘❌]|\[\s*[xX✓✔ ]?\s*\])"
+_DURATION_FRAG = r"(?:<\s*)?\d+(?:\.\d+)?(?:ms|[hms])(?:\s+\d+(?:\.\d+)?[ms])*\b"
+_INTERRUPT_FRAG = r"(?:esc|ctrl\+c)\s+to\s+interrupt\b"
+COMPLETED_SPINNER_RE = re.compile(
+    rf"^(?![^\n]*{_INTERRUPT_FRAG})\s*(?:"
+    rf"(?:(?:{_SPINNER_GLYPHS}|[─━═]+)\s+[\w'-]+(?:\s+[\w'-]+){{0,5}}|Worked)\s+for\s+{_DURATION_FRAG}"
+    rf"|{_SPINNER_GLYPHS}\s+[^\n]*?[·•]\s*done\b"
+    rf")",
     re.IGNORECASE,
 )
+_COMPACTING_RE = re.compile(
+    rf"^\s*(?:(?:{_SPINNER_GLYPHS}|[•·◦])\s+)?compacting\s+context\b"
+    rf"(?:\s*(?:…|\.\.\.|\([^()\n]*\)|(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b))*(?:\s*[·•|][^\n]*)?\s*$",
+    re.IGNORECASE,
+)
+_PURE_INTERRUPT_RE = re.compile(
+    rf"^\s*(?:(?:{_SPINNER_GLYPHS}|[•·◦⎿└│])\s*|\(\s*)?"
+    rf"(?:{_INTERRUPT_FRAG}|(?:\d+(?:\.\d+)?[hms]\s*)+[·•|]\s*{_INTERRUPT_FRAG})"
+    rf"(?:\s*\)|\s*[·•|][^\n]*)?\s*$",
+    re.IGNORECASE,
+)
+ACTIVE_SPINNER_RE = re.compile(
+    rf"(?:"
+    rf"{_PURE_INTERRUPT_RE.pattern}"
+    rf"|^\s*(?:{_SPINNER_GLYPHS}|[•·◦])\s+{_NON_CHECKBOX}[^\n]*?[·•|(]\s*{_INTERRUPT_FRAG}(?:\s*\)|\s*[·•|][^\n]*)?\s*$"
+    rf"|^\s*{_NON_CHECKBOX}[^\n]*?\(\s*\d+(?:\.\d+)?[hms][^()\n]*[·•|]\s*{_INTERRUPT_FRAG}\s*\)\s*$"
+    rf"|{_COMPACTING_RE.pattern}"
+    rf"|^\s*(?:(?:{_SPINNER_GLYPHS}|[•·◦])\s+)?(?:working|thinking)\s*(?:…|\.\.\.|\(\s*\d|\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b)"
+    rf"|^\s*(?:{_SPINNER_GLYPHS}|[•·◦])\s+(?:working|thinking)\s*$"
+    rf"|^\s*{_SPINNER_GLYPHS}\s+{_NON_CHECKBOX}[^\n]*?(?:…|\.\.\.|\(\s*\d+(?:\.\d+)?[hms]\b|{_INTERRUPT_FRAG})"
+    rf"|^\s*{_SPINNER_GLYPHS}\s+{_NON_CHECKBOX}(?![^\n]*\bfor\s+(?:<\s*)?\d)[^\n]*?\s(?:\d+h\s*)?(?:\d+m\s*)?\d+s\s*$"
+    rf"|^\s*{_BRAILLE_GLYPHS}\s+{_NON_CHECKBOX}\S"
+    rf")",
+    re.IGNORECASE,
+)
+_LONG_CMD_FRAG = r"\b(?:pytest|unittest|cargo\s+test|npm\s+test|latexmk|docker\s+build)\b"
+_LONG_CMD_RE = re.compile(_LONG_CMD_FRAG, re.IGNORECASE)
 LONG_GRACE_RE = re.compile(
-    r"(?:compacting\s+context|\bxhigh\b|pytest|unittest|cargo\s+test|npm\s+test|latexmk|docker\s+build|running\s+\d+\s+test)",
+    rf"(?:^\s*(?:(?:{_SPINNER_GLYPHS}|[●⏺•·◦⎿└│])\s+)?(?:(?:bash|shell|exec|run|command)\s*\(|(?:running|executing)\b)[^\n]*{_LONG_CMD_FRAG}"
+    rf"|^\s*(?:[\w.-]+@[\w.-]+:[^\s$%]*)?[$%]\s+[^\n]*{_LONG_CMD_FRAG}"
+    rf"|^\s*(?:[│|•·◦⎿└]\s*)?running\s+\d+\s+tests?\b)",
     re.IGNORECASE,
 )
 ERROR_BANNER_RE = re.compile(
@@ -282,6 +574,7 @@ PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 CLAUDE_PROJECTS_DIR = Path.home() / ".claude/projects"
+CODEX_SESSIONS_DIR = Path.home() / ".codex/sessions"
 CLAUDE_BOOKKEEPING_TYPES = {
     "cost-state", "last-prompt", "api-request-route", "attachment",
     "atis-latch", "tools-used", "ai-title", "mode", "permission-mode",
@@ -296,10 +589,11 @@ GEMINI_SETTINGS = Path.home() / ".gemini/settings.json"
 CURSOR_HOOKS = Path.home() / ".cursor/hooks.json"
 OPENCODE_PLUGIN = Path.home() / ".config/opencode/plugins/agent-watchdog.js"
 
+AGY_CLI_DIR = Path.home() / ".gemini/antigravity-cli"
 AGY_DATA_DIRS = (
     Path.home() / ".gemini/antigravity",
     Path.home() / ".gemini/antigravity-ide",
-    Path.home() / ".gemini/antigravity-cli",
+    AGY_CLI_DIR,
 )
 ACPMUX_BUILDS = Path.home() / ".acpmux/builds"
 AGENT_APPS = {"codex", "claude", "agy", "antigravity", "gemini", "cursor", "opencode"}
@@ -577,8 +871,12 @@ def valid_target_state(st):
         if key in st and not is_num(st[key]):
             return False
     for key in ("baseline_digest", "last_digest", "alerted_fp", "last_fallback_digest", "last_fallback_rev",
-                "last_status", "idle_marker", "screen_size"):
+                "last_status", "idle_marker", "screen_size", "last_hook_turn", "last_hook_rev", "last_hook_digest"):
         if key in st and not isinstance(st[key], str):
+            return False
+    if "recent_hook_turns" in st:
+        rt = st["recent_hook_turns"]
+        if not isinstance(rt, list) or len(rt) > 32 or not all(isinstance(x, str) for x in rt):
             return False
     return True
 
@@ -591,7 +889,7 @@ def valid_lease(item):
     if not (isinstance(item.get("id"), str) and item["id"]
             and isinstance(scope, dict) and scope.get("kind") in VALID_SCOPE_KINDS
             and isinstance(scope.get("id"), str) and scope["id"]
-            and (scope.get("kind") not in ("agy_session", "claude_session")
+            and (scope.get("kind") not in ("agy_session", "claude_session", "codex_session")
                  or (is_uuid(scope["id"]) and scope["id"] == scope["id"].lower()))
             and isinstance(sup, dict) and isinstance(sup.get("terminal"), str) and sup["terminal"]
             and isinstance(item.get("queue"), list) and all(valid_queue_item(q) for q in item["queue"])):
@@ -599,6 +897,8 @@ def valid_lease(item):
     if "backend" in item and item["backend"] not in VALID_BACKENDS:
         return False
     if "inbox_acked_seq" in item and not is_int(item["inbox_acked_seq"]):
+        return False
+    if "timer_script_mtime" in item and not is_num(item["timer_script_mtime"]):
         return False
     if "last_activity" in item and not is_num(item["last_activity"]):
         return False
@@ -919,6 +1219,77 @@ def claude_session_turn_hint(sid):
         info["reason"], info["when"])
 
 
+def _codex_session_file(sid):
+    if not is_uuid(sid) or not CODEX_SESSIONS_DIR.is_dir():
+        return None
+    try:
+        files = list(CODEX_SESSIONS_DIR.glob("*/*/*/rollout-*-%s.jsonl" % sid))
+    except OSError:
+        return None
+    return files[0] if len(files) == 1 and files[0].is_file() else None
+
+
+def codex_session_title(sid):
+    return "codex-%s" % sid[:8]
+
+
+def codex_session_state(sid):
+    """Structured read-only status of an external Codex session from its rollout JSONL."""
+    path = _codex_session_file(sid)
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+        with path.open("rb") as fh:
+            fh.seek(max(0, st.st_size - 524288))
+            tail = fh.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(tail):
+        item = jload(line.decode("utf-8", "replace"))
+        if not isinstance(item, dict) or item.get("type") != "event_msg":
+            continue
+        event = item.get("payload") or {}
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind in ("token_count", "agent_message_delta", "hook_started", "hook_completed"):
+            continue
+        digest = hashlib.sha256(line).hexdigest()[:16]
+        when = clock(st.st_mtime)
+        if kind == "task_complete":
+            return {
+                "status": "idle", "reason": "completed in Codex transcript (%s)" % clean_name(kind),
+                "reason_key": "codex_done", "digest": digest, "when": when,
+                "mtime": st.st_mtime, "long_grace": False,
+            }
+        if kind in ("turn_aborted", "error"):
+            return {
+                "status": "error", "reason": "Codex session %s" % clean_name(kind),
+                "reason_key": "codex_error", "digest": digest, "when": when,
+                "mtime": st.st_mtime, "long_grace": False,
+            }
+        return {
+            "status": "working", "reason": "Codex %s" % clean_name(kind or "active"),
+            "reason_key": "working", "digest": digest, "when": when,
+            "mtime": st.st_mtime, "long_grace": False,
+        }
+    return None
+
+
+def codex_session_turn_hint(sid):
+    info = codex_session_state(sid)
+    if not info:
+        return None
+    if info["status"] == "idle":
+        return "hint: Codex session latest turn already finished at %s; inspect immediately instead of waiting" % info["when"]
+    if info["status"] == "error":
+        return "hint: Codex session latest record contains an error (%s, updated %s); inspect now" % (
+            info["reason"], info["when"])
+    return "hint: Codex session still active (%s, updated %s); hook + timer probe will wake on completion/stall" % (
+        info["reason"], info["when"])
+
+
 def acpmux_session_meta(session_id):
     """Read local acpmux session.json for backend agentSessionId mapping (e.g. Codex conversation pool)."""
     if not isinstance(session_id, str) or not session_id:
@@ -1064,6 +1435,35 @@ class Topology:
             return self.conversation_info(tab_id, fallback_name=fallback_name or meta["name"]), "backend session id"
         return None, "no matching conversation tab"
 
+    def terminal_identity(self, term_id):
+        """Extract registered primary harness types and session UUIDs for a cmux terminal."""
+        harnesses = set()
+        session_ids = set()
+        extra = self.terms.get(term_id, {}).get("extra")
+        if isinstance(extra, dict):
+            h = normalize_harness(extra.get("agent") or "")
+            if h:
+                harnesses.add(h)
+            sid = extra.get("agent_session_id")
+            if isinstance(sid, str) and is_uuid(sid.strip()):
+                session_ids.add(sid.strip().lower())
+            for item in extra.get("program_status") or ():
+                if isinstance(item, dict):
+                    ph = normalize_harness(item.get("app") or "")
+                    if ph:
+                        harnesses.add(ph)
+        for a in self.agents:
+            if a.get("terminal_id") != term_id:
+                continue
+            aex = a.get("extra") if isinstance(a.get("extra"), dict) else {}
+            ah = normalize_harness(aex.get("agent") or "")
+            if ah:
+                harnesses.add(ah)
+            asid = aex.get("agent_session_id")
+            if isinstance(asid, str) and is_uuid(asid.strip()):
+                session_ids.add(asid.strip().lower())
+        return harnesses, session_ids
+
     def is_codex(self, term_id):
         extra = self.terms.get(term_id, {}).get("extra", {})
         if extra.get("agent") == "codex":
@@ -1078,7 +1478,8 @@ class Topology:
 
         1. Exact agent_session_id recorded by cmux;
         2. Full session_id visible on terminal screen (ignoring whitespace/hyphens);
-        3. Matching cwd plus terminal output within the last 15s (weak evidence).
+        3. Matching cwd plus terminal output within the last 15s (weak evidence, skipping terminals
+           whose known agent_session_id belongs to another session).
         Strong-evidence conflicts stop immediately rather than falling back to tier 3.
         """
         hits = {a.get("terminal_id") for a in self.agents
@@ -1100,7 +1501,11 @@ class Topology:
         if len(shown) == 1:
             return shown[0], "screen session id"
         fresh = []
+        sid_low = session_id.strip().lower() if isinstance(session_id, str) else ""
         for term_id in codex_terms:
+            _, term_sids = self.terminal_identity(term_id)
+            if term_sids and sid_low not in term_sids:
+                continue
             term = self.terms[term_id]
             at = term.get("extra", {}).get("last_output", {}).get("at_ms")
             if term.get("cwd") == cwd and at and now - int(at) / 1000.0 <= 15:
@@ -1246,7 +1651,7 @@ def scope_label(lease):
     scope = lease["scope"]
     labels = {
         "tab": "tab", "workspace": "workspace", "pane": "pane",
-        "agy_session": "agy-session", "claude_session": "claude-session",
+        "agy_session": "agy-session", "claude_session": "claude-session", "codex_session": "codex-session",
     }
     return "%s '%s'" % (labels.get(scope["kind"], scope["kind"]), scope.get("name") or scope["id"][:12])
 
@@ -1306,10 +1711,8 @@ def in_scope(lease, info):
         return info.get("tab_id") == scope["id"]
     if scope["kind"] == "workspace":
         return info.get("ws_id") == scope["id"]
-    if scope["kind"] == "agy_session":
-        return info.get("kind") == "agy_session" and info.get("session_id") == scope["id"]
-    if scope["kind"] == "claude_session":
-        return info.get("kind") == "claude_session" and info.get("session_id") == scope["id"]
+    if scope["kind"] in ("agy_session", "claude_session", "codex_session"):
+        return info.get("kind") == scope["kind"] and info.get("session_id") == scope["id"]
     return False
 
 
@@ -1317,7 +1720,7 @@ def scope_closed(reg, lease, topo):
     """Return True if all non-supervisor targets in scope have closed."""
     backend = lease_backend(lease)
     scope = lease["scope"]
-    if backend == "inbox" or scope["kind"] in ("agy_session", "claude_session"):
+    if backend == "inbox" or scope["kind"] in ("agy_session", "claude_session", "codex_session"):
         return False
     if topo is None:
         return False
@@ -1384,6 +1787,78 @@ def send_notices(notices):
         notify(*notice)
 
 
+def cleanup_orphan_wait_files(reg):
+    """Remove stale wait-*.fifo and wait-*.lock files that no longer match any active lease.
+
+    Never removes files belonging to an active lease, symlinks, deliver-*.lock, or any wait
+    lock currently held by a live process.
+    """
+    if not STATE.is_dir():
+        return 0
+    active_ids = {
+        x["id"] for x in (reg.get("leases") or [])
+        if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"]
+    }
+    orphan_ids = set()
+    try:
+        for entry in os.scandir(STATE):
+            name = entry.name
+            if not name.startswith("wait-"):
+                continue
+            if name.endswith(".fifo"):
+                lid = name[5:-5]
+            elif name.endswith(".lock"):
+                lid = name[5:-5]
+            else:
+                continue
+            if lid and lid not in active_ids:
+                orphan_ids.add(lid)
+    except OSError:
+        return 0
+    removed = 0
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    for lid in sorted(orphan_ids):
+        fifo_path = STATE / ("wait-%s.fifo" % lid)
+        lock_path = STATE / ("wait-%s.lock" % lid)
+        if lock_path.is_symlink() or fifo_path.is_symlink():
+            continue
+        if lock_path.exists():
+            fd = None
+            try:
+                fd = os.open(lock_path, os.O_RDONLY | nofollow)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                try:
+                    if fifo_path.exists() and not fifo_path.is_symlink() and fifo_path.is_fifo():
+                        fifo_path.unlink()
+                        removed += 1
+                except OSError:
+                    pass
+                try:
+                    if not lock_path.is_symlink():
+                        lock_path.unlink()
+                        removed += 1
+                except OSError:
+                    pass
+            except OSError:
+                continue
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        elif fifo_path.exists() and not fifo_path.is_symlink() and fifo_path.is_fifo():
+            try:
+                fifo_path.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def tick(reg, topo, now):
     """Check TTL expiry, scope closure, and supervisor liveness.
 
@@ -1410,6 +1885,7 @@ def tick(reg, topo, now):
             notices.append(deregister(reg, lease, "all targets in scope closed", ltopo))
         else:
             lease.pop("closing_since", None)
+    cleanup_orphan_wait_files(reg)
     return notices
 
 
@@ -1563,9 +2039,32 @@ def _is_user_prompt_line(line):
     return True
 
 
+def _strip_codex_recap_lines(lines):
+    """Strip Codex idle auto-inserted `↳ Recap:` lines and their deeper-indented wrapped continuations."""
+    out = []
+    recap_indent = None
+    for ln in lines:
+        m = CODEX_RECAP_RE.match(ln)
+        if m:
+            recap_indent = len(m.group(1))
+            continue
+        if recap_indent is not None:
+            stripped = ln.strip()
+            if not stripped or set(stripped) <= SEPARATORS or STATUS_BAR_RE.search(ln):
+                recap_indent = None
+                out.append(ln)
+                continue
+            indent = len(ln) - len(ln.lstrip())
+            if indent >= recap_indent + 2 and not _RECAP_CONT_STOP_RE.match(ln):
+                continue
+            recap_indent = None
+        out.append(ln)
+    return out
+
+
 def _normalize_line(line):
-    text = ANSI_RE.sub("", line)
-    if STATUS_BAR_RE.search(text):
+    text = unicodedata.normalize("NFC", ANSI_RE.sub("", line))
+    if STATUS_BAR_RE.search(text) or CODEX_RECAP_RE.match(text):
         return ""
     if SPINNER_CHARS_RE.match(text.lstrip()):
         text = re.sub(r"\s+(?:\d+h\s*)?(?:\d+m\s*)?\d+s\s*$", "", text)
@@ -1636,14 +2135,9 @@ def _screen_digest_relation(prev_digest, new_digest):
     return "narrower" if len_b < len_a else "wider"
 
 
-def _digest_tag(digest):
-    parsed = _parse_screen_digest(digest)
-    return parsed[0] if parsed else (digest or "none")
-
-
 def classify_terminal_screen(screen):
     """Purely read-only classification of the latest turn on a terminal screen."""
-    rows = [ANSI_RE.sub("", ln) for ln in str(screen.get("text", "")).split("\n")]
+    rows = [unicodedata.normalize("NFC", ANSI_RE.sub("", ln)) for ln in str(screen.get("text", "")).split("\n")]
     prompt_idle = screen_prompt_idle(screen)
     # Locate the bottom input prompt row (must be an input prompt, never an earlier user message).
     prompt_row = None
@@ -1663,15 +2157,28 @@ def classify_terminal_screen(screen):
         if _is_user_prompt_line(body[idx]):
             turn_start = idx + 1
             break
-    turn_lines = [ln for ln in body[turn_start:] if ln.strip() and not (set(ln.strip()) <= SEPARATORS)]
+    raw_turn_lines = _strip_codex_recap_lines(body[turn_start:])
+    turn_lines = [ln for ln in raw_turn_lines if ln.strip() and not (set(ln.strip()) <= SEPARATORS)]
     tail = turn_lines[-16:]
     # Compare line order so a newer disconnect/error banner is never masked by an older spinner line above it.
     last_spinner_idx = -1
+    max_spinner_idx = -1
+    last_noncmd_spinner_idx = -1
+    last_completed_idx = -1
     last_error_idx = -1
     last_error_line = ""
     for idx, ln in enumerate(tail):
-        if idx >= len(tail) - 8 and ACTIVE_SPINNER_RE.search(ln):
+        if COMPLETED_SPINNER_RE.search(ln):
+            last_spinner_idx = -1
+            last_noncmd_spinner_idx = -1
+            last_completed_idx = idx
+        elif idx >= len(tail) - 8 and ACTIVE_SPINNER_RE.search(ln):
             last_spinner_idx = idx
+            max_spinner_idx = idx
+            if (not _LONG_CMD_RE.search(ln)
+                    and not re.search(r"\b(?:running|executing)\b", ln, re.IGNORECASE)
+                    and not _PURE_INTERRUPT_RE.search(ln)):
+                last_noncmd_spinner_idx = idx
         if idx >= len(tail) - 6 and ERROR_BANNER_RE.search(ln):
             last_error_idx = idx
             last_error_line = clean_name(ln, 80)
@@ -1697,9 +2204,15 @@ def classify_terminal_screen(screen):
                             last_error_line = clean_name(joined, 80)
                         break
 
-    screen_error = last_error_line if (last_error_idx >= 0 and last_error_idx > last_spinner_idx) else ""
+    screen_error = last_error_line if (last_error_idx >= 0 and last_error_idx > max_spinner_idx) else ""
     active_spinner = (last_spinner_idx >= 0 and not screen_error)
-    long_grace = bool(LONG_GRACE_RE.search("\n".join(tail[-12:]))) or any(
+    recent_start = max(len(tail) - 12, last_completed_idx + 1)
+    long_grace = any(
+        _COMPACTING_RE.search(ln)
+        or (ACTIVE_SPINNER_RE.search(ln) and _LONG_CMD_RE.search(ln))
+        or (LONG_GRACE_RE.search(ln) and last_noncmd_spinner_idx <= idx)
+        for idx, ln in enumerate(tail[recent_start:], start=recent_start)
+    ) or any(
         re.search(r"\bxhigh\b", ln, re.I) and STATUS_BAR_RE.search(ln) for ln in rows[-8:]
     )
 
@@ -1737,6 +2250,16 @@ def scope_targets(reg, lease, topo):
             "session_id": sid,
             "tab_id": None,
             "tab_name": scope.get("name") or claude_session_title(sid),
+            "ws_id": None,
+        }]
+    if scope["kind"] == "codex_session":
+        sid = scope["id"]
+        return [{
+            "id": "codex:%s" % sid,
+            "kind": "codex_session",
+            "session_id": sid,
+            "tab_id": None,
+            "tab_name": scope.get("name") or codex_session_title(sid),
             "ws_id": None,
         }]
     if topo is None:
@@ -1802,6 +2325,7 @@ def _idle_terminal_view(term, screen):
     rows = screen.get("rows") or term.get("rows")
     if not (cols and rows):
         return "", ""
+    size = f"{cols}x{rows}"
     for item in term.get("extra", {}).get("program_status") or ():
         if not isinstance(item, dict):
             continue
@@ -1812,9 +2336,9 @@ def _idle_terminal_view(term, screen):
         seq = str(item.get("updated_seq") or "")
         stamp = str(item.get("updated_at_ms") or "")
         if state in ("idle", "done") and (seq.isdigit() or stamp.isdigit()):
-            return f"{app}:{state}:{seq}:{stamp}", f"{cols}x{rows}"
+            return f"{app}:{state}:{seq}:{stamp}", size
         break
-    return "", ""
+    return "", size
 
 
 def observe_target(topo, target, now):
@@ -1827,6 +2351,11 @@ def observe_target(topo, target, now):
         return info
     if kind == "claude_session":
         info = claude_session_state(target["session_id"])
+        if not info:
+            return {"status": "unknown", "reason": "", "reason_key": "unknown", "digest": "", "long_grace": False}
+        return info
+    if kind == "codex_session":
+        info = codex_session_state(target["session_id"])
         if not info:
             return {"status": "unknown", "reason": "", "reason_key": "unknown", "digest": "", "long_grace": False}
         return info
@@ -1879,17 +2408,21 @@ def observe_target(topo, target, now):
         if screen.get("dead"):
             return {"status": "error", "reason": "tmux pane exited", "reason_key": "exited", "digest": "", "long_grace": False}
         cls = classify_terminal_screen(screen)
+        tmux_size = "%dx%d" % (screen.get("cols") or 0, screen.get("rows") or 0) if (screen.get("cols") and screen.get("rows")) else ""
         if cls["screen_error"]:
             return {"status": "error", "reason": cls["screen_error"], "reason_key": "disconnect",
+                    "screen_size": tmux_size,
                     "digest": cls["digest"], "stream_rev": "", "input_at": 0, "long_grace": False}
         if not cls["active_spinner"] and cls["prompt_idle"]:
             return {"status": "idle", "reason": "idle prompt", "reason_key": "term_idle",
-                    "idle_marker": "", "screen_size": "%dx%d" % (screen.get("cols") or 0, screen.get("rows") or 0),
+                    "idle_marker": "", "screen_size": tmux_size or "0x0",
                     "digest": cls["digest"], "stream_rev": "", "input_at": 0, "long_grace": False}
         if cls["active_spinner"]:
             return {"status": "working", "reason": "working", "reason_key": "working",
+                    "screen_size": tmux_size,
                     "digest": cls["digest"], "stream_rev": "", "input_at": 0, "long_grace": cls["long_grace"]}
         return {"status": "unknown", "reason": "", "reason_key": "unknown",
+                "screen_size": tmux_size,
                 "digest": cls["digest"], "stream_rev": "", "input_at": 0, "long_grace": False}
     ps = program_agent_state(topo, tid)
     ps_state = ps[0] if ps else None
@@ -1915,23 +2448,26 @@ def observe_target(topo, target, now):
                 "digest": "", "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
 
     cls = classify_terminal_screen(screen)
+    idle_marker, screen_size = _idle_terminal_view(term, screen)
     # Priority: explicit disconnect/error > idle/done > working (working NEVER masks disconnect banner).
     if cls["screen_error"]:
         return {"status": "error", "reason": cls["screen_error"], "reason_key": "disconnect",
+                "screen_size": screen_size,
                 "digest": cls["digest"], "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
     if not cls["active_spinner"] and (
         (cls["prompt_idle"] and (out_age is None or out_age >= 5))
         or (ag_state in ("idle", "done") and ps_state in (None, "idle"))
     ):
         reason = "idle prompt" if cls["prompt_idle"] else "agent idle"
-        idle_marker, screen_size = _idle_terminal_view(term, screen)
         return {"status": "idle", "reason": reason, "reason_key": "term_idle",
                 "idle_marker": idle_marker, "screen_size": screen_size,
                 "digest": cls["digest"], "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
     if cls["active_spinner"] or ag_state == "working" or ps_state == "busy":
         return {"status": "working", "reason": "working", "reason_key": "working",
+                "screen_size": screen_size,
                 "digest": cls["digest"], "stream_rev": stream_rev, "input_at": input_at, "long_grace": cls["long_grace"]}
     return {"status": "unknown", "reason": "", "reason_key": "unknown",
+            "screen_size": screen_size,
             "digest": cls["digest"], "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
 
 
@@ -1984,7 +2520,9 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
     prev_digest = st.get("last_digest") or ""
     resized = (prev_status == status == "idle" and idle_marker and idle_marker == st.get("idle_marker")
                and screen_size and st.get("screen_size") and screen_size != st["screen_size"])
-    st.update(idle_marker=idle_marker, screen_size=screen_size)
+    st["idle_marker"] = idle_marker
+    if screen_size:
+        st["screen_size"] = screen_size
     last_input_at = st.get("last_input_at", 0) or 0
     last_hook_at = st.get("last_hook_at", 0) or 0
     if prev_status == "hook" and status == "idle" and input_at <= last_hook_at:
@@ -2005,7 +2543,7 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
             st.update(last_fallback_digest=digest, last_fallback_rev=stream_rev)
     if input_at > last_input_at:
         st["last_input_at"] = input_at
-    first_result = (prev_status == "unknown" and obs.get("reason_key") in ("agy_done", "claude_done")
+    first_result = (prev_status == "unknown" and obs.get("reason_key") in ("agy_done", "claude_done", "codex_done")
                     and obs.get("mtime", now) >= lease.get("created_at", 0))
     dig_rel = _screen_digest_relation(prev_digest, digest) if (digest and prev_digest) else "different"
     progressed = bool(digest and prev_digest and dig_rel == "different") or first_result or new_input
@@ -2038,7 +2576,7 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
             stall_limit = max(stall_limit, EXTENDED_STALL_MIN)
         silent_for = now - st.get("last_progress", now)
         if silent_for >= stall_limit:
-            fp = "%d:stall:%s" % (st.get("epoch", 1), _digest_tag(st.get("last_digest")))
+            fp = "%d:stall" % st.get("epoch", 1)
             if st.get("alerted_fp") != fp:
                 st["alerted_fp"] = fp
                 return ("stall", "no substantive progress for %s" % human(silent_for), fp)
@@ -2062,7 +2600,7 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
             return None
         st["idle_strikes"] = st.get("idle_strikes", 0) + 1
         # A transcript can finish just before its Stop worker runs.
-        external = obs.get("reason_key") in ("agy_done", "claude_done")
+        external = obs.get("reason_key") in ("agy_done", "claude_done", "codex_done")
         fresh = "mtime" in obs and now - obs["mtime"] < DEDUPE_SECONDS
         needed = 1 if external and not fresh else 2
         if st["idle_strikes"] < needed:
@@ -2080,11 +2618,60 @@ def apply_target_observation(lease, target, obs, now, baseline_only=False):
     return None
 
 
-def record_hook_arrival(lease, target_id, now, current_rev="", current_digest=""):
-    """Coordinate real hook arrival with fallback probe state; suppress only same-turn late hooks."""
+def make_hook_turn_key(hook_session="", hook_turn=""):
+    turn = (hook_turn or "").strip()
+    if not turn:
+        return ""
+    sid = (hook_session or "").strip().lower()
+    return "%s:%s" % (sid, turn) if sid else turn
+
+
+def _remember_hook_turn(st, turn_key):
+    if not turn_key:
+        return
+    recent = [x for x in (st.get("recent_hook_turns") or []) if isinstance(x, str) and x != turn_key]
+    recent.append(turn_key)
+    st["recent_hook_turns"] = recent[-MAX_RECENT_TURNS:]
+    st["last_hook_turn"] = turn_key
+
+
+def _same_hook_digest(prev_hdig, eff_hdig, raw_hdig):
+    if not (prev_hdig and eff_hdig):
+        return False
+    if prev_hdig == eff_hdig or (raw_hdig and prev_hdig == raw_hdig):
+        return True
+    if prev_hdig.startswith(SCREEN_DIGEST_PREFIX) and eff_hdig.startswith(SCREEN_DIGEST_PREFIX):
+        return _screen_digest_relation(prev_hdig, eff_hdig) != "different"
+    return False
+
+
+def record_hook_arrival(lease, target_id, now, current_rev="", current_digest="",
+                        hook_turn="", hook_session="", current_input_at=0, hook_digest=""):
+    """Coordinate real hook arrival with fallback probe state and bounded turn deduplication.
+
+    - When a turn ID is present, dedupe against the bounded (session, turn) ring buffer and clear
+      the stale 2s last_event window on confirmed new turns so fast consecutive turns are never lost.
+    - When no turn ID is present, prefer strong finished-step digest evidence over stream_rev;
+      when neither is available, fall back to the 2s dedupe window and allow arrivals beyond it.
+    - Suppress same-turn late hooks arriving within LATE_HOOK_GRACE (180s) after a fallback probe.
+    """
     targets = lease.setdefault("targets", {})
     st = targets.get(target_id)
+    turn_key = make_hook_turn_key(hook_session, hook_turn)
+    raw_hdig = hook_digest or current_digest
+    sid_low = (hook_session or "").strip().lower()
+    if raw_hdig and sid_low and not raw_hdig.startswith(SCREEN_DIGEST_PREFIX) and not raw_hdig.startswith(sid_low + ":"):
+        eff_hook_digest = "%s:%s" % (sid_low, raw_hdig)
+    else:
+        eff_hook_digest = raw_hdig
     if st is not None:
+        seen = [x for x in (st.get("recent_hook_turns") or []) if isinstance(x, str)]
+        old_last = st.get("last_hook_turn")
+        if isinstance(old_last, str) and old_last and old_last not in seen:
+            seen.append(old_last)
+        if turn_key and turn_key in seen:
+            st["last_hook_at"] = now
+            return False
         if ((not st.get("armed") or st.get("last_status") == "error") and st.get("last_fallback_at")
                 and now - st["last_fallback_at"] < LATE_HOOK_GRACE):
             fb_rev = st.get("last_fallback_rev") or ""
@@ -2096,10 +2683,45 @@ def record_hook_arrival(lease, target_id, now, current_rev="", current_digest=""
             )
             if same_turn:
                 st["last_hook_at"] = now
+                _remember_hook_turn(st, turn_key)
                 return False
+        prev_rev = st.get("last_hook_rev") or ""
+        prev_hdig = st.get("last_hook_digest") or ""
+        input_floor = max(st.get("last_input_at", 0) or 0, st.get("last_hook_at", 0) or 0)
+        has_new_input = bool(current_input_at and current_input_at > input_floor)
+        rev_same = bool(prev_rev and current_rev and prev_rev == current_rev)
+        rev_changed = bool(prev_rev and current_rev and prev_rev != current_rev)
+        has_strong_dig = bool(prev_hdig and eff_hook_digest)
+        dig_same = _same_hook_digest(prev_hdig, eff_hook_digest, raw_hdig) if has_strong_dig else False
+        dig_changed = has_strong_dig and not dig_same
+        if (not turn_key and st.get("last_hook_at") and not st.get("armed")
+                and st.get("last_status") != "error" and not has_new_input):
+            if dig_same:
+                st["last_hook_at"] = now
+                return False
+            if not has_strong_dig and rev_same:
+                st["last_hook_at"] = now
+                return False
+        confirmed_new_turn = bool(
+            turn_key or st.get("armed") or has_new_input or dig_changed
+            or (not has_strong_dig and rev_changed)
+        )
+        if confirmed_new_turn:
+            lease.get("last_event", {}).pop(target_id, None)
         st["armed"] = False
         st["idle_strikes"] = 0
         st["last_hook_at"] = now
+        if current_input_at and current_input_at > (st.get("last_input_at", 0) or 0):
+            st["last_input_at"] = current_input_at
+        _remember_hook_turn(st, turn_key)
+        if current_rev:
+            st["last_hook_rev"] = current_rev
+        else:
+            st.pop("last_hook_rev", None)
+        if eff_hook_digest:
+            st["last_hook_digest"] = eff_hook_digest
+        else:
+            st.pop("last_hook_digest", None)
         st["last_status"] = "idle" if current_digest else "hook"
         st["last_digest"] = current_digest
         st["epoch"] = st.get("epoch", 1) + 1
@@ -2108,7 +2730,9 @@ def record_hook_arrival(lease, target_id, now, current_rev="", current_digest=""
         st.pop("last_fallback_rev", None)
         st.pop("last_fallback_digest", None)
     else:
-        targets[target_id] = {
+        if turn_key:
+            lease.get("last_event", {}).pop(target_id, None)
+        entry = {
             "baseline_digest": "",
             "last_digest": current_digest,
             "last_progress": now,
@@ -2119,6 +2743,14 @@ def record_hook_arrival(lease, target_id, now, current_rev="", current_digest=""
             "alerted_fp": "",
             "last_hook_at": now,
         }
+        if current_input_at:
+            entry["last_input_at"] = current_input_at
+        if current_rev:
+            entry["last_hook_rev"] = current_rev
+        if eff_hook_digest:
+            entry["last_hook_digest"] = eff_hook_digest
+        _remember_hook_turn(entry, turn_key)
+        targets[target_id] = entry
     return True
 
 
@@ -2510,6 +3142,88 @@ def worker_timeout(*_):
     os._exit(0)
 
 
+def exact_external_target(reg, harness, sid):
+    """Return an external target descriptor iff the registry has an exact UUID lease for (harness, sid)."""
+    if not is_uuid(sid):
+        return None, ""
+    kind_map = {"codex": "codex_session", "claude": "claude_session", "antigravity": "agy_session"}
+    want_kind = kind_map.get(normalize_harness(harness))
+    if not want_kind:
+        return None, ""
+    hit = next((x for x in reg["leases"]
+                if x["scope"]["kind"] == want_kind and x["scope"]["id"] == sid), None)
+    if not hit:
+        return None, ""
+    if want_kind == "codex_session":
+        return {
+            "id": "codex:%s" % sid,
+            "kind": "codex_session",
+            "session_id": sid,
+            "tab_id": None,
+            "tab_name": hit["scope"].get("name") or codex_session_title(sid),
+            "ws_id": None,
+            "ws_name": "",
+        }, "codex external session id"
+    if want_kind == "claude_session":
+        return {
+            "id": "claude:%s" % sid,
+            "kind": "claude_session",
+            "session_id": sid,
+            "tab_id": None,
+            "tab_name": claude_session_title(sid),
+            "ws_id": None,
+            "ws_name": "",
+        }, "claude session id"
+    return {
+        "id": "agy:%s" % sid,
+        "kind": "agy_session",
+        "session_id": sid,
+        "tab_id": None,
+        "tab_name": agy_session_title(sid),
+        "ws_id": None,
+        "ws_name": "",
+    }, "antigravity session id"
+
+
+def reused_agy_session(topo, term, registered):
+    """Verify live Antigravity session ID on a reused cmux terminal via activity timing and status bar."""
+    extra = topo.terms[term].get("extra") or {}
+    since = str((extra.get("activity") or {}).get("since_ms") or "")
+    rows = [r for r in topo.agents if r.get("terminal_id") == term]
+    if len(rows) != 1 or len(registered) != 1 or not since.isdigit():
+        return ""
+    stamp = str(rows[0].get("updated_at_ms") or "")
+    if not stamp.isdigit() or not 0 < int(stamp) < int(since):
+        return ""
+    if not any(isinstance(p, dict) and p.get("app") in ("antigravity", "agy")
+               and p.get("state") in ("working", "done", "idle")
+               and str(p.get("updated_at_ms")).isdigit() and int(p["updated_at_ms"]) >= int(since)
+               for p in extra.get("program_status") or ()):
+        return ""
+    rc, out, _ = cmux("--json", "terminal", term, "screen", "read", "--details", timeout=2)
+    screen = jload(out) if rc == 0 else None
+    if not isinstance(screen, dict):
+        return ""
+    lines = ANSI_RE.sub("", str(screen.get("text") or "")).rstrip().splitlines()
+    if len(lines) < 2 or "│ ctx " not in lines[-2]:
+        return ""
+    match = re.fullmatch(r"cwd .+ │ .+ │ id ([0-9a-f-]{36}|[0-9a-f]{8}…)", lines[-1].strip(), re.I)
+    if not match:
+        return ""
+    shown = match.group(1).lower()
+    if is_uuid(shown):
+        return shown
+    if not shown.endswith("…") or any(s.startswith(shown[:8]) for s in registered):
+        return ""
+    # Narrow panes show an 8-char prefix; resolve only if uniquely matched in local CLI brain dir.
+    brain = AGY_CLI_DIR / "brain"
+    try:
+        hits = [p.name for p in brain.glob(shown[:8] + "-*") if is_uuid(p.name) and p.is_dir()]
+    except OSError:
+        return ""
+    return hits[0] if len(hits) == 1 else ""
+
+
 def cmd_worker(args):
     signal.signal(signal.SIGALRM, worker_timeout)
     signal.alarm(WORKER_SECONDS)
@@ -2519,6 +3233,14 @@ def cmd_worker(args):
     active_backends = {lease_backend(x) for x in initial["leases"]}
     tmux_pane = getattr(args, "tmux_pane", None)
     tmux_srv = getattr(args, "tmux_server", None) or ""
+    exact_only = bool(getattr(args, "exact_session_only", False))
+    raw_codex_sid = getattr(args, "codex_session", None)
+    codex_sid_low = raw_codex_sid.strip().lower() if isinstance(raw_codex_sid, str) else ""
+    direct_codex = next((x for x in initial["leases"] if x["scope"]["kind"] == "codex_session"
+                         and x["scope"]["id"] in (raw_codex_sid, codex_sid_low)), None)
+    if exact_only and raw_codex_sid and not direct_codex:
+        log("codex subtask hook %s: no matching codex_session lease, skipped" % raw_codex_sid[:8])
+        return
     cmux_topo = snapshot() if "cmux" in active_backends else None
     tmux_topo = tmux_snapshot() if ("tmux" in active_backends or tmux_pane) else None
     if tmux_topo is not None and tmux_srv and not tmux_topo.server_id:
@@ -2532,12 +3254,42 @@ def cmd_worker(args):
     agy_session = getattr(args, "agy_session", None)
     claude_session = getattr(args, "claude_session", None)
     session_name = getattr(args, "session_name", "") or ""
+    hook_harness = normalize_harness(getattr(args, "hook_harness", "") or "")
+    hook_session = (getattr(args, "hook_session", "") or "").strip().lower()
+    hook_turn = (getattr(args, "hook_turn", "") or "").strip()
 
     if args.terminal:
         if cmux_topo is not None:
-            me = cmux_topo.info(args.terminal)
-            if me:
-                candidates.append(("cmux", args.terminal, me, "env", cmux_topo))
+            term = args.terminal
+            term_harnesses, term_sids = cmux_topo.terminal_identity(term)
+            live_sid = ""
+            if (hook_harness == "antigravity" and term_harnesses == {"antigravity"}
+                    and term_sids and term in cmux_topo.terms and is_uuid(hook_session)):
+                live_sid = reused_agy_session(cmux_topo, term, term_sids)
+            mismatch_reason = ""
+            if hook_harness and term_harnesses and hook_harness not in term_harnesses:
+                mismatch_reason = "primary harness is %s, ignoring %s subtask hook" % (
+                    "/".join(sorted(term_harnesses)), hook_harness)
+            elif is_uuid(hook_session) and term_sids and hook_session not in term_sids:
+                mismatch_reason = "primary session is %s, ignoring other session %s hook" % (
+                    "/".join(s[:8] for s in sorted(term_sids)), hook_session[:8])
+            elif live_sid and live_sid != hook_session:
+                mismatch_reason = "live AGY session is %s, ignoring stale session %s hook" % (
+                    live_sid[:8], hook_session[:8])
+            if mismatch_reason:
+                ext_me, ext_how = exact_external_target(initial, hook_harness, hook_session)
+                if ext_me:
+                    candidates.append((None, None, ext_me, ext_how, cmux_topo or tmux_topo))
+                elif live_sid and live_sid == hook_session:
+                    me = cmux_topo.info(term)
+                    if me:
+                        candidates.append(("cmux", term, me, "AGY status bar session id", cmux_topo))
+                else:
+                    log("terminal %s: %s" % (term[:12], mismatch_reason))
+            else:
+                me = cmux_topo.info(term)
+                if me:
+                    candidates.append(("cmux", term, me, "env", cmux_topo))
     if tmux_pane:
         if tmux_topo is not None:
             if not tmux_srv or not tmux_topo.server_id or tmux_topo.server_id == tmux_srv:
@@ -2576,21 +3328,32 @@ def cmd_worker(args):
                 "ws_name": "",
             }
             candidates.append((None, None, me, "claude session id", cmux_topo or tmux_topo))
-    if not candidates and getattr(args, "codex_session", None) and cmux_topo is not None:
-        me, conv_how = cmux_topo.resolve_conversation(args.codex_session)
+    if direct_codex and is_uuid(codex_sid_low):
+        me = {
+            "id": "codex:%s" % codex_sid_low,
+            "kind": "codex_session",
+            "session_id": codex_sid_low,
+            "tab_id": None,
+            "tab_name": direct_codex["scope"].get("name") or codex_session_title(codex_sid_low),
+            "ws_id": None,
+            "ws_name": "",
+        }
+        candidates.append((None, None, me, "codex session id", cmux_topo or tmux_topo))
+    if not candidates and raw_codex_sid and not exact_only and cmux_topo is not None:
+        me, conv_how = cmux_topo.resolve_conversation(raw_codex_sid)
         if me:
             candidates.append(("cmux", me["id"], me, conv_how, cmux_topo))
         elif conv_how == "ambiguous strong evidence, skipped":
-            log("codex hook %s: %s" % (args.codex_session[:8], conv_how))
+            log("codex hook %s: %s" % (raw_codex_sid[:8], conv_how))
             return
         else:
-            term, how = cmux_topo.resolve_codex(args.codex_session, args.cwd, time.time())
+            term, how = cmux_topo.resolve_codex(raw_codex_sid, getattr(args, "cwd", "") or "", time.time())
             if term:
                 me = cmux_topo.info(term)
                 if me:
                     candidates.append(("cmux", term, me, how, cmux_topo))
             else:
-                log("codex hook %s: %s, skipped" % (args.codex_session[:8], how))
+                log("codex hook %s: %s, skipped" % (raw_codex_sid[:8], how))
                 return
 
     if not candidates:
@@ -2598,18 +3361,30 @@ def cmd_worker(args):
 
     topo_by_backend = {"cmux": cmux_topo, "tmux": tmux_topo, "inbox": None}
     obs_by_key = {}
+    hdig_by_key = {}
     for b_hint, term, me, _how, btopo in candidates:
         if me and me["id"] not in supervisor_terminals(initial) and any(
                 in_scope(lease, me) and (b_hint is None or lease_backend(lease) == b_hint)
                 for lease in initial["leases"]):
             obs = {}
+            hdig = ""
             if btopo is not None and me["id"] in btopo.terms:
                 tm = btopo.terms[me["id"]]
-                output = (tm.get("extra") or {}).get("last_output") or {}
+                extra = tm.get("extra") or {}
+                output = extra.get("last_output") or {}
+                inp = extra.get("last_input") or {}
                 obs["stream_rev"] = str(tm.get("stream_revision") or output.get("at_ms") or "")
+                inp_ms = inp.get("at_ms")
+                if str(inp_ms).isdigit():
+                    obs["input_at"] = int(inp_ms) / 1000.0
+                if not hook_turn and hook_harness == "antigravity" and is_uuid(hook_session):
+                    agy_st = agy_session_state(hook_session)
+                    if agy_st and agy_st.get("status") == "idle" and agy_st.get("digest"):
+                        hdig = agy_st["digest"]
             else:
                 obs = observe_target(btopo, me, time.time())
             obs_by_key[(b_hint, me["id"])] = obs
+            hdig_by_key[(b_hint, me["id"])] = hdig
 
     now = time.time()
     # Phase 1: short registry lock only; no external IPC inside lock.
@@ -2638,8 +3413,11 @@ def cmd_worker(args):
                     obs = obs_by_key.get((b_hint, me["id"]), {})
                     cur_rev = obs.get("stream_rev", "")
                     cur_dig = obs.get("digest", "") if obs.get("status") == "idle" else ""
+                    cur_input_at = obs.get("input_at", 0) or 0
+                    hdig = hdig_by_key.get((b_hint, me["id"]), "")
+                    effective_session = hook_session or (me.get("session_id") if isinstance(me, dict) else "") or ""
                     event_info = me
-                    if lease["scope"]["kind"] in ("agy_session", "claude_session") and lease["scope"].get("name"):
+                    if lease["scope"]["kind"] in ("agy_session", "claude_session", "codex_session") and lease["scope"].get("name"):
                         event_info = dict(me, tab_name=lease["scope"]["name"])
                     if obs.get("status") == "error":
                         event = apply_target_observation(lease, event_info, obs, now)
@@ -2647,8 +3425,12 @@ def cmd_worker(args):
                         if event and enqueue(reg, lease, event_info, now, *event):
                             batches_by_backend.setdefault(lb, {}).setdefault(lease["supervisor"]["terminal"], []).append(copy.deepcopy(lease))
                         break
-                    if not record_hook_arrival(lease, event_info["id"], now, current_rev=cur_rev, current_digest=cur_dig):
-                        log("lease %s: late hook for %s suppressed (already woken by fallback probe)" % (
+                    if not record_hook_arrival(lease, event_info["id"], now, current_rev=cur_rev,
+                                               current_digest=cur_dig, hook_turn=hook_turn,
+                                               hook_session=effective_session,
+                                               current_input_at=cur_input_at,
+                                               hook_digest=hdig):
+                        log("lease %s: duplicate/late hook for %s suppressed" % (
                             lease["id"], clean_name(event_info["tab_name"]) or event_info["id"][:12]))
                         break
                     if enqueue(reg, lease, event_info, now):
@@ -2673,6 +3455,13 @@ def delivery_lock(sup_term):
         yield
 
 
+def script_mtime():
+    try:
+        return round(SELF.stat().st_mtime, 3)
+    except OSError:
+        return 0.0
+
+
 def timer_alive(pid, lease_id):
     if not pid:
         return False
@@ -2686,11 +3475,28 @@ def timer_alive(pid, lease_id):
             and ("--id %s " % lease_id in command or command.rstrip().endswith("--id %s" % lease_id)))
 
 
+def timer_is_stale(lease, current_mtime=None):
+    """Return True iff lease has a live timer process started from an older script mtime on disk."""
+    pid = lease.get("timer_pid")
+    if not pid:
+        return False
+    started = lease.get("timer_script_mtime")
+    if not (is_num(started) and started > 0):
+        started = lease.get("created_at")
+    if not (is_num(started) and started > 0):
+        return False
+    cur = script_mtime() if current_mtime is None else current_mtime
+    if not cur or cur <= started:
+        return False
+    return timer_alive(pid, lease["id"])
+
+
 def ensure_timer(lease_id):
     with registry(write=False) as reg:
         pid = next((x.get("timer_pid") for x in reg["leases"] if x["id"] == lease_id), None)
     if timer_alive(pid, lease_id):
         return True
+    started_mtime = script_mtime()
     try:
         child = subprocess.Popen(
             [sys.executable, "-I", str(SELF), "timer", "--id", lease_id],
@@ -2705,6 +3511,7 @@ def ensure_timer(lease_id):
         for item in reg["leases"]:
             if item["id"] == lease_id:
                 item["timer_pid"] = child.pid
+                item["timer_script_mtime"] = started_mtime
     return True
 
 
@@ -2721,7 +3528,9 @@ def detect_add_backend(args):
         return "cmux"
     if (os.environ.get("TMUX_PANE") or "").strip():
         return "tmux"
-    if getattr(args, "agy_session", None) or getattr(args, "claude_session", None):
+    if (getattr(args, "agy_session", None)
+            or getattr(args, "claude_session", None)
+            or getattr(args, "codex_session", None)):
         if snapshot() is not None:
             return "cmux"
         if tmux_snapshot() is not None:
@@ -2738,12 +3547,15 @@ def cmd_add(args):
         ("workspace", args.workspace),
         ("agy_session", getattr(args, "agy_session", None)),
         ("claude_session", getattr(args, "claude_session", None)),
+        ("codex_session", getattr(args, "codex_session", None)),
     ) if v]
     if len(chosen) != 1:
-        sys.exit("specify exactly one target: --pane <id>, --tab <tab>, --workspace <workspace>, --agy-session <uuid>, or --claude-session <uuid>")
+        sys.exit("specify exactly one target: --pane <id>, --tab <tab>, --workspace <workspace>, "
+                 "--agy-session <uuid>, --claude-session <uuid>, or --codex-session <uuid>")
     kind, selector = chosen[0]
-    if backend == "inbox" and kind not in ("agy_session", "claude_session"):
-        sys.exit("inbox backend requires --claude-session <uuid> or --agy-session <uuid> (use cmux or tmux for --pane/--tab/--workspace)")
+    if backend == "inbox" and kind not in ("agy_session", "claude_session", "codex_session"):
+        sys.exit("inbox backend requires --claude-session <uuid>, --codex-session <uuid>, or --agy-session <uuid> "
+                 "(use cmux or tmux for --pane/--tab/--workspace)")
     if backend == "cmux" and kind == "pane":
         sys.exit("--pane is supported on the tmux backend (pass --backend tmux or run inside tmux)")
 
@@ -2788,6 +3600,12 @@ def cmd_add(args):
             sys.exit("--claude-session requires a full 36-character UUID: %s" % selector)
         scope_name = clean_name(getattr(args, "name", "") or "") or claude_session_title(sid)
         hit = {"id": sid, "name": scope_name}
+    elif kind == "codex_session":
+        sid = selector.strip().lower()
+        if not is_uuid(sid):
+            sys.exit("--codex-session requires a full 36-character UUID: %s" % selector)
+        scope_name = clean_name(getattr(args, "name", "") or "") or codex_session_title(sid)
+        hit = {"id": sid, "name": scope_name}
     else:
         hit, hits = topo.resolve(kind, selector)
         if hit is None:
@@ -2818,7 +3636,7 @@ def cmd_add(args):
                 lease["probe"] = probe
             if getattr(args, "stall", None) and args.stall > 0:
                 lease["stall"] = stall
-            if kind in ("agy_session", "claude_session") and getattr(args, "name", None):
+            if kind in ("agy_session", "claude_session", "codex_session") and getattr(args, "name", None):
                 lease["scope"]["name"] = clean_name(args.name) or lease["scope"].get("name", "")
         else:
             lease = {
@@ -2854,6 +3672,8 @@ def cmd_add(args):
         hint = agy_session_turn_hint(hit["id"])
     elif kind == "claude_session":
         hint = claude_session_turn_hint(hit["id"])
+    elif kind == "codex_session":
+        hint = codex_session_turn_hint(hit["id"])
     elif baseline_obs:
         for t, obs in baseline_obs:
             if obs["status"] == "error":
@@ -2895,6 +3715,7 @@ def cmd_stop(args):
             if args.all or lease["id"] == args.id or (not args.id and lease["supervisor"]["terminal"] == term):
                 reg["leases"].remove(lease)
                 removed.append(lease)
+        cleanup_orphan_wait_files(reg)
     for lease in removed:
         log("deregistered lease %s: scope %s (user stop)" % (lease["id"], scope_label(lease)))
         print("deregistered lease %s: scope %s" % (lease["id"], scope_label(lease)))
@@ -2920,17 +3741,27 @@ def cmd_list(args):
             notices += tick(reg, btopo, time.time())
         if not topos:
             notices += tick(reg, None, time.time())
-        leases = reg["leases"]
+        leases = copy.deepcopy(reg["leases"])
     send_notices(notices)
+    cur_mtime = script_mtime()
     if args.json:
+        for lease in leases:
+            stale = timer_is_stale(lease, cur_mtime)
+            lease["timer_stale"] = stale
+            if stale:
+                lease["disk_script_mtime"] = cur_mtime
         print(json.dumps(leases, ensure_ascii=False, indent=1))
         return
     now = time.time()
     for lease in leases:
         sup = lease["supervisor"]
+        stale = timer_is_stale(lease, cur_mtime)
         print("lease %s [%s]  scope %s  supervisor '%s'  queued %d  expires in %s" % (
             lease["id"], lease_backend(lease), scope_label(lease), sup.get("tab_name") or sup["terminal"][:12],
             len(lease["queue"]), human(lease.get("last_activity", now) + lease.get("ttl", DEFAULT_TTL) - now)))
+        if stale:
+            print("    warning: running timer (pid %s) predates script on disk; restart lease to reload" % (
+                lease.get("timer_pid"),))
         for item in lease["queue"]:
             print("    queued: %s (%s, %dx)" % (item["name"], clock(item["at"]), item.get("count", 1)))
         delivered = lease.get("last_delivered")
@@ -3082,9 +3913,23 @@ def probe_lease_once(lease_id, topo, now):
 
 
 def cmd_timer(args):
+    started_mtime = script_mtime()
+    logged_stale = False
+    with registry(write=True) as reg:
+        cur = next((x for x in reg["leases"] if x["id"] == args.id), None)
+        if cur is not None and cur.get("timer_pid") in (None, os.getpid()):
+            cur["timer_pid"] = os.getpid()
+            if started_mtime:
+                cur["timer_script_mtime"] = started_mtime
     next_probe = 0.0
     while True:
         now = time.time()
+        if not logged_stale and started_mtime:
+            cur_mtime = script_mtime()
+            if cur_mtime and cur_mtime > started_mtime:
+                log("lease %s: running timer (pid=%d, script mtime=%.3f) predates script on disk (%.3f); "
+                    "restart lease to reload" % (args.id, os.getpid(), started_mtime, cur_mtime))
+                logged_stale = True
         with registry(write=False) as reg:
             lease = next((x for x in reg["leases"] if x["id"] == args.id), None)
             if lease:
@@ -3572,8 +4417,15 @@ def cmd_doctor(args):
     print("script   %s (%s)" % ("ok" if SELF.exists() else "missing", SELF))
     print("cmux     %s" % cmux_capability_status())
     print("tmux     %s" % tmux_capability_status())
-    print("inbox    ok (plain-terminal fallback for --claude-session / --agy-session + 'wait'/'ack')")
-    print("registry %s (%d active lease(s))" % (REG, len(read_registry()["leases"])))
+    print("inbox    ok (plain-terminal fallback for --claude-session / --codex-session / --agy-session + 'wait'/'ack')")
+    leases = read_registry()["leases"]
+    print("registry %s (%d active lease(s))" % (REG, len(leases)))
+    cur_mtime = script_mtime()
+    stale_ids = [x["id"] for x in leases if timer_is_stale(x, cur_mtime)]
+    if stale_ids:
+        print("timers   stale (%d running timer(s) predate script on disk: %s)" % (len(stale_ids), ", ".join(stale_ids)))
+    else:
+        print("timers   ok (%d active lease(s))" % len(leases))
     sys.exit(0 if ok else 1)
 
 
@@ -3613,6 +4465,10 @@ def main():
     worker.add_argument("--terminal")
     worker.add_argument("--tmux-pane")
     worker.add_argument("--tmux-server")
+    worker.add_argument("--hook-harness")
+    worker.add_argument("--hook-session")
+    worker.add_argument("--hook-turn")
+    worker.add_argument("--exact-session-only", action="store_true")
     worker.add_argument("--agent-session")
     worker.add_argument("--agy-session")
     worker.add_argument("--claude-session")
@@ -3628,7 +4484,8 @@ def main():
     add.add_argument("--workspace", help="Target cmux workspace or tmux session name/id")
     add.add_argument("--agy-session", help="External Antigravity session 36-char UUID")
     add.add_argument("--claude-session", help="External Claude Code session 36-char UUID (e.g. Antigravity IDE / VS Code / Terminal)")
-    add.add_argument("--name", help="Display name override (with --agy-session or --claude-session)")
+    add.add_argument("--codex-session", help="External Codex session 36-char UUID (e.g. standalone terminal / IDE)")
+    add.add_argument("--name", help="Display name override (with --agy-session, --claude-session, or --codex-session)")
     add.add_argument("--supervisor", help="Supervisor id: cmux term_.../conv:..., tmux %%<id>, or inbox:<name>")
     add.add_argument("--ttl", type=int, help="Inactivity expiry seconds (default: 14400 = 4h)")
     add.add_argument("--probe", type=int, help="Local health probe interval seconds (default: 120 = 2m)")

@@ -56,8 +56,8 @@ Making that two-AI review loop reliable in practice usually breaks in three plac
 
 | Capability | How `agent-watchdog` handles it |
 |---|---|
-| **Scoped leases** | Watch a single `cmux` tab (`--tab`), an entire workspace (`--workspace`), an external Antigravity session (`--agy-session <uuid>`), or an external Claude Code session in Antigravity IDE / VS Code (`--claude-session <uuid>`) |
-| **Hook-first + liveness fallback** | Sub-second turn-completion hooks paired with a local read-only per-lease timer probe (`--probe 120`, `--stall 1800`, 90m grace for `Compacting`/`xhigh`) that catches transport disconnects (`stream disconnected`, `API Error: fetch failed`), missed hooks, and stalls — zero extra daemons, zero target keystrokes |
+| **Scoped leases** | Watch a single `cmux` tab or `tmux` window (`--tab`), a `tmux` pane (`--pane`), an entire workspace/session (`--workspace`), or an external session UUID (`--claude-session`, `--codex-session`, `--agy-session`) |
+| **Hook-first + liveness fallback** | Sub-second turn-completion hooks (with subagent & nested CLI call-chain filtering, bounded `(session, turn)` dedupe, and reused-terminal session verification) paired with a local read-only per-lease timer probe (`--probe 120`, `--stall 1800`, 90m grace for active `Compacting`/`xhigh`/test runs) that catches transport disconnects (`stream disconnected`, `API Error: fetch failed`), missed hooks, and stalls — ignoring completed spinner summaries, idle resizes, and Codex `↳ Recap:` auto-refreshes, while tracking disk-script drift on long-lived timers |
 | **Multi-terminal backends** | Works across **`cmux 2.0+`** (terminal & native conversation tabs), universal **`tmux`** (any macOS/Linux terminal: Terminal.app, iTerm2, Ghostty, WezTerm, VS Code terminal, SSH), and **plain terminals (`inbox` + `wait`/`ack`)** without any multiplexer |
 | **Draft-safe delivery** | Verifies cursor + prompt + separator/placeholder before sending keystrokes (supports Claude Code IDE `[⧉ ...]` badges, multiline drafts, and attachment drafts) |
 | **3-phase locking** | Short registry lock + per-supervisor delivery lock + sequence-numbered queue subtraction — concurrent wakes merge cleanly and mid-flight events are never dropped |
@@ -74,7 +74,7 @@ Making that two-AI review loop reliable in practice usually breaks in three plac
 |---|---|---|
 | **`tmux`** | Any macOS/Linux terminal (Terminal.app, iTerm2, Ghostty, WezTerm, VS Code, SSH) | Auto-detected via `$TMUX_PANE`; supports `--pane`, `--tab` (window), `--workspace` (session), read-only `capture-pane` probing, conservative draft/copy-mode/`synchronize-panes` guard, and `send-keys` wakeup |
 | **`cmux`** | `cmux 2.0+` (`cmux-tui` with `session current snapshot`) | Full terminal & native conversation tab supervision, `End`-key draft verification, and `cmux attention` |
-| **`inbox`** | Any plain terminal (zero multiplexer required) | Works with `--claude-session <uuid>` / `--agy-session <uuid>`, writes wake cues to `$STATE/inbox/` + optional OS notification, and pairs with `agent-watchdog wait --ack` |
+| **`inbox`** | Any plain terminal (zero multiplexer required) | Works with `--claude-session <uuid>` / `--codex-session <uuid>` / `--agy-session <uuid>`, writes wake cues to `$STATE/inbox/` + optional OS notification, cleans up orphan `wait-*.fifo`/`.lock` files on expiry/stop, and pairs with `agent-watchdog wait --ack` |
 
 ### 1. Install the CLI
 
@@ -116,6 +116,7 @@ agent-watchdog add --workspace "release-prep"
 
 # In any plain terminal (zero multiplexer required — inbox + wait/ack)
 agent-watchdog add --backend inbox --claude-session "11112222-3333-4444-5555-666677778888" --name "ide-fix"
+agent-watchdog add --backend inbox --codex-session "33334444-5555-6666-7777-88889999aaaa" --name "codex-fix"
 agent-watchdog wait --ack                       # blocks until turn end / disconnect / stall
 
 # External Antigravity App / IDE session (works with cmux, tmux, or inbox)
@@ -133,9 +134,9 @@ agent-watchdog stop
 
 A temporary cmux workspace also exercised disconnects, queued delivery, late hooks and consecutive turns with simulated terminal output and transcript fixtures. Live model connections were left intact.
 
-All six adapters and three transport backends (`cmux`, `tmux`, `inbox`) in this public `v0.3.0` package are verified by **43 isolated unit/regression tests** (temporary `HOME`, isolated mocked `cmux`/`tmux`, Python 3.9 & 3.12+, including paths with spaces, sibling-hook preservation, multi-pane `tmux` routing & draft/copy-mode guards, plain-terminal `inbox` `wait`/`ack`, disconnect/missed-hook/stall probing, and external `--claude-session` / `--agy-session` state machines). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
+All six adapters and three transport backends (`cmux`, `tmux`, `inbox`) in this public package are verified by **52 isolated unit/regression tests** (temporary `HOME`, isolated mocked `cmux`/`tmux`, Python 3.9 & 3.12+, including paths with spaces, sibling-hook preservation, multi-pane `tmux` routing & draft/copy-mode guards, plain-terminal `inbox` `wait`/`ack`, completion-line & resize-safe stall probing, subagent/nested CLI call-chain filtering & bounded turn dedupe, reused-terminal Antigravity session verification, Codex `↳ Recap:` idle guard, orphan `wait-*.fifo`/`.lock` cleanup, long-lived timer script-mtime drift reporting, and external `--claude-session` / `--codex-session` / `--agy-session` state machines). We explicitly separate where core logic originated from what has been tested on the extracted public package itself:
 
-| Tool | Adapter ID | Config target | Hook event | Public `v0.2.2` verification & boundary |
+| Tool | Adapter ID | Config target | Hook event | Public verification & boundary |
 |---|---|---|---|---|
 | **Claude Code** | `claude` | `~/.claude/settings.json` | `hooks.Stop` | **Core · Isolated unit tests passed** (logic migrated from a private `cmux 2.0` workflow live-tested on Claude Code; live E2E of the extracted public package pending) |
 | **Codex** | `codex` | `~/.codex/hooks.json` | `hooks.Stop` | **Core · Isolated unit tests passed** (logic migrated from a private `cmux 2.0` workflow live-tested on Codex + `acpmux` pool; restart existing Codex sessions once after `install`; public live E2E pending) |
@@ -145,7 +146,7 @@ All six adapters and three transport backends (`cmux`, `tmux`, `inbox`) in this 
 | **OpenCode** | `opencode` | `~/.config/opencode/plugins/agent-watchdog.js` | `event: session.idle` | **Preset · Schema & isolated unit tests passed** (managed ESM plugin with ownership marker; refuses to overwrite user files; live OpenCode TUI test pending) |
 
 > [!NOTE]
-> **Automatic wakeup boundary:** Automatic turn-completion injection requires a compatible `cmux 2.0+` build (`cmux --json session current snapshot`) and a supervisor running in a `cmux` terminal or conversation tab. Outside compatible `cmux` hosts (including `v0.65.x` builds or standalone IDE panels), use the portable Skill/rule presets below — the supervisor explicitly reports that automatic wakeup is unavailable and falls back cleanly to manual re-invocation instead of spawning polling scripts.
+> **Transport & wakeup boundary:** Direct turn-completion injection works across universal **`tmux`** (any macOS/Linux terminal) and compatible **`cmux 2.0+`** (`cmux --json session current snapshot`). Outside both multiplexers, use the built-in **`inbox`** backend (`--backend inbox` + `agent-watchdog wait --ack`) for external `--claude-session` / `--codex-session` / `--agy-session` UUIDs, or fall back to manual re-invocation with the portable Skill/rule presets below instead of spawning polling scripts.
 
 ## Portable Agent Skill & presets
 
@@ -168,7 +169,7 @@ You can migrate the **Watchdog Supervisor** workflow (read-only verification, tw
 `agent-watchdog` separates **wakeup signaling (CLI)** from **auditing & handback (Supervisor AI rule)**:
 
 1. **Lease-first ordering:** `agent-watchdog add` atomically persists the lease and starts a lightweight per-lease expiry timer (exits automatically on `stop`, scope closure, or 4h idle).
-2. **Ultra-fast hook path:** When a target ends its turn, `agent-watchdog hook` exits `0` immediately (<40 ms) if no leases are active; otherwise it spawns a detached one-shot worker and returns immediately so the host agent never blocks.
+2. **Lightweight non-blocking hook path:** When a target ends its turn, `agent-watchdog hook` exits `0` immediately on empty leases (typical stdlib single-file Python cold/warm overhead ~70–170 ms on `/usr/bin/python3` 3.9 or ~40 ms on Python 3.12 — well below 3s/5s hook timeouts). When leases are active, it filters subagent payloads and nested/non-interactive CLI subtasks (`-p`/`exec`/`AGENT_WATCHDOG_SUBTASK=1`), then spawns a detached one-shot worker with bounded `(session, turn)` deduplication so the host agent never blocks.
 3. **Draft-safe delivery:** For terminal supervisors, `agent-watchdog` reads screen cursor details, verifies the prompt marker (`❯`, `›`, `>`) and separator/placeholder, sends a harmless `End` key check, and only injects the wake cue if nothing is typed. For `cmux` conversation tabs, it checks `session-idle-facts-v1`, `hasDraft`, and attachment draft manifests before using native `cmux agent send`.
 4. **Cues, not commands:** Wakeup messages (`[Watchdog Wake] ...`, or Chinese `【监军唤醒】...` when `AGENT_WATCHDOG_LANG=zh`) explicitly mark themselves as cues. Supervisors verify an active lease via `agent-watchdog list` before auditing deliverables read-only.
 
@@ -179,17 +180,20 @@ You can migrate the **Watchdog Supervisor** workflow (read-only verification, tw
 | `agent-watchdog adapters [--json]` | List all 6 hook adapters, config paths, install state, and verification tier |
 | `agent-watchdog install [--tools auto\|core\|all\|a,b] [--dry-run]` | Idempotently merge turn-completion hooks (defaults to `auto`; backs up existing files first) |
 | `agent-watchdog uninstall [--tools all\|a,b] [--dry-run]` | Cleanly remove only `agent-watchdog` hooks, preserving unrelated hooks |
-| `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | Verify hook installation for the selected scope (defaults to `auto`), `cmux` snapshot capability, and active leases |
-| `agent-watchdog add --tab <target> \| --workspace <target> \| --agy-session <uuid> \| --claude-session <uuid>` | Register or renew a supervision lease (`--ttl`, `--probe`, `--stall`, `--supervisor`, `--name`) |
-| `agent-watchdog list [--json]` | Run expiry/closure checks and list active leases, pending queues, and last wake |
-| `agent-watchdog stop [--id <lease> \| --all]` | Deregister lease(s) without killing unrelated PIDs |
-| `agent-watchdog tick` | Run expiry and scope-closure checks only |
+| `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | Verify hook installation for the selected scope (defaults to `auto`), `cmux`/`tmux`/`inbox` readiness, active leases, and whether any running timer predates the script on disk |
+| `agent-watchdog add --pane <id> \| --tab <target> \| --workspace <target> \| --claude-session <uuid> \| --codex-session <uuid> \| --agy-session <uuid>` | Register or renew a supervision lease (`--backend`, `--ttl`, `--probe`, `--stall`, `--supervisor`, `--name`) |
+| `agent-watchdog list [--json]` | Run expiry/closure checks and list active leases, pending queues, timer staleness, and last wake |
+| `agent-watchdog wait [--id <lease>] [--timeout <sec>] [--ack] [--json]` | Block until an `inbox` wake event arrives (exits `2` on timeout) |
+| `agent-watchdog ack (--id <lease> \| --all)` | Acknowledge pending `inbox` wake events |
+| `agent-watchdog stop [--id <lease> \| --all]` | Deregister lease(s) and clean up orphan `wait-*.fifo`/`.lock` files without killing unrelated PIDs |
+| `agent-watchdog tick` | Run expiry, scope-closure, and orphan wait-file cleanup checks only |
 | `agent-watchdog version` | Print CLI version |
 
 **Environment variables:**
 - `AGENT_WATCHDOG_STATE_DIR` — state directory for `leases.json`, locks, and `events.log` (default: `~/.local/state/agent-watchdog`)
 - `AGENT_WATCHDOG_LANG` — wakeup language: `en` (default) or `zh` (`【监军唤醒】...`)
 - `AGENT_WATCHDOG_PYTHON` — override Python interpreter path (default: `/usr/bin/python3` if present, else `python3`)
+- `AGENT_WATCHDOG_SUBTASK` — set to `1` in custom wrapper scripts to mark child CLI runs as subtasks so they never inherit parent terminal leases
 
 ## Local-First Agent Toolkit Series
 

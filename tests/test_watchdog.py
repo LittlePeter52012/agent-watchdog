@@ -1703,6 +1703,533 @@ class TestMultiTerminalBackends(unittest.TestCase):
             self.assertIn("inbox    ok", r_ok.stdout)
 
 
+class TestReliabilityAndSubtaskHardening(unittest.TestCase):
+    def _make_lease(self, now, lease_id="L_hard_1", kind="tab", scope_id="tab_a", name="worker-a", backend="cmux"):
+        sup = {"terminal": "term_sup", "tab": "tab_sup", "tab_name": "sup",
+               "workspace": "ws_1", "workspace_name": "work"}
+        if backend == "inbox":
+            sup = {"terminal": "inbox:default", "tab": None, "tab_name": "inbox:default",
+                   "workspace": None, "workspace_name": ""}
+        return {
+            "id": lease_id,
+            "backend": backend,
+            "scope": {"kind": kind, "id": scope_id, "name": name},
+            "supervisor": sup,
+            "created_at": now, "last_activity": now, "ttl": 14400, "probe": 120, "stall": 1800,
+            "queue": [], "last_event": {}, "seq": 0, "targets": {},
+        }
+
+    def test_01_completion_line_nfc_non_checkbox_and_long_grace_reset(self):
+        import unicodedata
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            def cls_of(body):
+                lines = body.split("\n") + ["", "❯ ", "─" * 40]
+                return mod.classify_terminal_screen({
+                    "text": "\n".join(lines),
+                    "cursor_row": len(lines) - 2,
+                    "cursor_col": 2,
+                    "cursor_visible": True,
+                })
+
+            # Completed spinner lines (including NFC-normalized decomposed text & up to 6 words & ·done)
+            nfd_done = unicodedata.normalize("NFD", "✻ Café résumé cogitated for 33s · done 1:37 AM")
+            for done_line in (
+                "✻ Cogitated for 33s · done 1:37 AM",
+                "─ Worked on three subtle fixes for 2m 10s",
+                "Worked for < 1s",
+                "✻ Planning · done",
+                nfd_done,
+            ):
+                with self.subTest(done=done_line):
+                    res = cls_of("❯ task\n✻ Philosophizing… (2m 10s)\n" + done_line)
+                    self.assertFalse(res["active_spinner"])
+
+            # Non-checkbox & prose guards must NOT trigger active_spinner
+            for inactive in (
+                "  ✓ Working (12s · esc to interrupt)",
+                "✔ Working (12s)",
+                "• Working on a fix.",
+                "✻  double-spaced item",
+                "✻ [x] completed checklist item",
+            ):
+                with self.subTest(inactive=inactive):
+                    self.assertFalse(cls_of("❯ task\n" + inactive)["active_spinner"])
+
+            # Active spinners including Running tests & • Working MUST trigger active_spinner
+            for active in (
+                "⠋ Running tests",
+                "• Working",
+                "◦ Working (3s)",
+                "Running tests (12s · esc to interrupt)",
+                "⡿  Working... 25s",
+            ):
+                with self.subTest(active=active):
+                    self.assertTrue(cls_of("❯ task\n" + active)["active_spinner"])
+
+            # Error BEFORE active spinner followed by completion line must NOT resurrect old error
+            recovered = cls_of(
+                "❯ task\n"
+                "■ stream disconnected before completion: Transport error\n"
+                "✻ Running bash… (5s · esc to interrupt)\n"
+                "✻ Cogitated for 12s · done 1:37 AM"
+            )
+            self.assertEqual(recovered["screen_error"], "")
+            self.assertFalse(recovered["active_spinner"])
+
+            # Long command BEFORE a completion line must NOT grant 90m long_grace
+            finished_cmd = cls_of(
+                "❯ build\n"
+                "● Bash(latexmk -xelatex main.tex)\n"
+                "running 42 tests\n"
+                "✻ Cogitated for 33s · done 1:37 AM\n"
+                "• Working"
+            )
+            self.assertFalse(finished_cmd["long_grace"])
+
+            # Active long command AFTER completion line MUST grant long_grace
+            active_cmd = cls_of(
+                "❯ build\n"
+                "✻ Cogitated for 33s · done 1:37 AM\n"
+                "● Bash(pytest -q)\n"
+                "running 42 tests"
+            )
+            self.assertTrue(active_cmd["long_grace"])
+
+    def test_02_stall_fingerprint_dedupes_wider_viewport_and_preserves_screen_size(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = 1000.0
+            lease = self._make_lease(now)
+            target = {"id": "term_a", "kind": "terminal", "tab_name": "worker-a"}
+
+            narrow_text = "x" * 200
+            wide_text = "y" * 64 + narrow_text
+            d_narrow = mod._encode_screen_digest(narrow_text, top_clipped=True)
+            d_wide = mod._encode_screen_digest(wide_text, top_clipped=True)
+            self.assertEqual(mod._screen_digest_relation(d_narrow, d_wide), "wider")
+
+            mod.apply_target_observation(
+                lease, target,
+                {"status": "working", "digest": d_narrow, "screen_size": "80x24", "long_grace": False},
+                now, baseline_only=True,
+            )
+            self.assertEqual(lease["targets"]["term_a"]["screen_size"], "80x24")
+
+            # First stall fires with epoch-only fingerprint "1:stall"
+            ev1 = mod.apply_target_observation(
+                lease, target,
+                {"status": "working", "digest": d_narrow, "screen_size": "80x24", "long_grace": False},
+                now + 1900,
+            )
+            self.assertIsNotNone(ev1)
+            self.assertEqual(ev1[0], "stall")
+            self.assertEqual(ev1[2], "1:stall")
+
+            # Widening terminal updates last_digest & screen_size, but MUST NOT re-fire stall in same epoch
+            ev_wider = mod.apply_target_observation(
+                lease, target,
+                {"status": "working", "digest": d_wide, "screen_size": "160x40", "long_grace": False},
+                now + 2100,
+            )
+            self.assertIsNone(ev_wider)
+            self.assertEqual(lease["targets"]["term_a"]["screen_size"], "160x40")
+
+            # Real substantive progress advances epoch; subsequent stall fires "2:stall"
+            d_new = mod._encode_screen_digest("completely new progress output " * 10, top_clipped=False)
+            self.assertIsNone(mod.apply_target_observation(
+                lease, target,
+                {"status": "working", "digest": d_new, "screen_size": "160x40", "long_grace": False},
+                now + 2200,
+            ))
+            ev2 = mod.apply_target_observation(
+                lease, target,
+                {"status": "working", "digest": d_new, "screen_size": "160x40", "long_grace": False},
+                now + 4100,
+            )
+            self.assertIsNotNone(ev2)
+            self.assertEqual(ev2[0], "stall")
+            self.assertEqual(ev2[2], "2:stall")
+
+    def test_03_subagent_payload_and_ancestry_call_chain_filtering(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            # Payload subagent filters
+            for payload in (
+                {"hook_event_name": "SubagentStop", "session_id": "11112222-3333-4444-5555-666677778888",
+                 "transcript_path": "/tmp/.claude/projects/x.jsonl"},
+                {"hook_event_name": "Stop", "agent_id": "sub-1", "session_id": "11112222-3333-4444-5555-666677778888",
+                 "transcript_path": "/tmp/.claude/projects/x.jsonl"},
+                {"hook_event_name": "Stop", "parent_thread_id": "parent-1",
+                 "session_id": "11112222-3333-4444-5555-666677778888",
+                 "transcript_path": "/tmp/.codex/sessions/2026/12/29/rollout.jsonl"},
+                {"hookEventName": "Stop",
+                 "conversationId": "11112222-3333-4444-5555-666677778888",
+                 "rootConversationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"},
+            ):
+                self.assertTrue(mod.parse_hook_payload(payload)["is_subagent"], payload)
+
+            # Generic ancestry chain classification (no hardcoded private wrappers)
+            self.assertEqual(mod.classify_call_chain(["claude -p 'summarize'"]), "non-interactive:claude")
+            self.assertEqual(mod.classify_call_chain(["codex --model demo-model exec 'run tests'"]), "non-interactive:codex")
+            self.assertEqual(mod.classify_call_chain(["agy --print 'check'"]), "non-interactive:antigravity")
+            self.assertEqual(mod.classify_call_chain(["gemini -p 'check'"]), "non-interactive:gemini")
+            self.assertEqual(mod.classify_call_chain(["codex", "claude"]), "nested-agent")
+            # Interactive single agent & ignored daemons pass cleanly
+            self.assertEqual(mod.classify_call_chain([
+                "/bin/sh -c '/usr/bin/python3 -I /opt/agent_watchdog.py hook'",
+                "codex app-server",
+                "claude",
+            ]), "")
+            self.assertEqual(mod.classify_call_chain(["agy remote-control", "agy"]), "")
+
+            # Generic env override AGENT_WATCHDOG_SUBTASK=1 strips inherited CMUX_TUI_TERMINAL_ID
+            sid = "11112222-3333-4444-5555-666677778888"
+            other_sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            now = time.time()
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [
+                    self._make_lease(now, lease_id="L_tab", kind="tab", scope_id="tab_a"),
+                    self._make_lease(now, lease_id="L_codex", kind="codex_session", scope_id=sid, backend="inbox"),
+                ]
+            spawned = []
+            with mock.patch.dict(os.environ, {"CMUX_TUI_TERMINAL_ID": "term_a", "AGENT_WATCHDOG_SUBTASK": "1"}), \
+                 mock.patch.object(mod, "hook_spawn", side_effect=spawned.append):
+                # Unleased subtask codex exec must NOT inherit term_a
+                with mock.patch.object(mod, "read_stdin", return_value=json.dumps({
+                    "session_id": other_sid, "turn_id": "t1",
+                    "transcript_path": "/tmp/.codex/sessions/2026/12/29/rollout-1-%s.jsonl" % other_sid,
+                    "cwd": "/tmp/p",
+                }).encode()):
+                    mod.hook()
+                self.assertEqual(spawned, [])
+
+                # Explicitly leased external codex_session UUID MUST still route with --exact-session-only
+                with mock.patch.object(mod, "read_stdin", return_value=json.dumps({
+                    "session_id": sid, "turn_id": "t2",
+                    "transcript_path": "/tmp/.codex/sessions/2026/12/29/rollout-1-%s.jsonl" % sid,
+                    "cwd": "/tmp/p",
+                }).encode()):
+                    mod.hook()
+                self.assertEqual(len(spawned), 1)
+                self.assertEqual(spawned[0][:2], ["--codex-session", sid])
+                self.assertIn("--exact-session-only", spawned[0])
+                self.assertIn("--hook-turn", spawned[0])
+
+    def test_04_bounded_turn_dedupe_fast_new_turn_and_strong_digest_priority(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = 2000.0
+            lease = self._make_lease(now)
+            sid = "11112222-3333-4444-5555-666677778888"
+
+            # 1) Turn ID dedupe: duplicate & out-of-order replay suppressed, fast new turn (<2s) NOT swallowed
+            self.assertTrue(mod.record_hook_arrival(lease, "term_a", now, hook_session=sid, hook_turn="turn-1"))
+            self.assertTrue(mod.enqueue(None, lease, {"id": "term_a", "tab_name": "w"}, now))
+            self.assertFalse(mod.record_hook_arrival(lease, "term_a", now + 0.5, hook_session=sid, hook_turn="turn-1"))
+            # Fast consecutive turn 0.8s later clears 2s last_event window and enqueues!
+            self.assertTrue(mod.record_hook_arrival(lease, "term_a", now + 0.8, hook_session=sid, hook_turn="turn-2"))
+            self.assertTrue(mod.enqueue(None, lease, {"id": "term_a", "tab_name": "w"}, now + 0.8))
+            # Out-of-order replay of turn-1 still suppressed
+            self.assertFalse(mod.record_hook_arrival(lease, "term_a", now + 1.5, hook_session=sid, hook_turn="turn-1"))
+
+            # 2) Bounded ring buffer capped at MAX_RECENT_TURNS = 16
+            for i in range(3, 25):
+                self.assertTrue(mod.record_hook_arrival(lease, "term_a", now + i, hook_session=sid, hook_turn="turn-%d" % i))
+            recent = lease["targets"]["term_a"]["recent_hook_turns"]
+            self.assertEqual(len(recent), mod.MAX_RECENT_TURNS)
+            self.assertTrue(mod.valid_target_state(lease["targets"]["term_a"]))
+
+            # 3) Without turn ID: strong finished-step digest overrides stream_rev jitter
+            lease2 = self._make_lease(now)
+            self.assertTrue(mod.record_hook_arrival(
+                lease2, "term_a", now, current_rev="10", hook_session=sid, hook_digest="step-abc"))
+            # Same digest even with newer stream_rev -> suppressed!
+            self.assertFalse(mod.record_hook_arrival(
+                lease2, "term_a", now + 5, current_rev="11", hook_session=sid, hook_digest="step-abc"))
+            # Changed digest -> confirmed new turn, allowed even within 2s!
+            self.assertTrue(mod.record_hook_arrival(
+                lease2, "term_a", now + 5.5, current_rev="11", hook_session=sid, hook_digest="step-def"))
+
+            # 4) Terminal identity mismatch & resolve_codex Tier 3 skips known other-session terminals
+            topo = sample_topo(mod)
+            topo.agents = [{"terminal_id": "term_a", "extra": {"agent": "codex", "agent_session_id": sid}}]
+            topo.terms["term_a"]["extra"]["last_output"] = {"at_ms": int(now * 1000)}
+            other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            hit, _ = topo.resolve_codex(other, "/tmp/p", now)
+            self.assertIsNone(hit)
+
+    def test_05_reused_agy_terminal_stale_registration_guard(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            old_sid = "11111111-1111-1111-1111-111111111111"
+            new_sid = "22222222-2222-2222-2222-222222222222"
+            now = time.time()
+            topo = sample_topo(mod)
+            topo.terms["term_b"]["extra"] = {
+                "agent": "antigravity",
+                "activity": {"since_ms": 200000},
+                "program_status": [{"app": "antigravity", "state": "done", "updated_at_ms": 205000}],
+            }
+            topo.agents = [{
+                "terminal_id": "term_b",
+                "updated_at_ms": 100000,
+                "extra": {"agent": "antigravity", "agent_session_id": old_sid},
+            }]
+            full_bar = "\n".join([
+                "Done.",
+                "model │ ctx ██░░ 25%",
+                "cwd ~/demo │ branch main │ id %s" % new_sid,
+            ])
+            with mock.patch.object(mod, "cmux", return_value=(0, json.dumps({"text": full_bar}), "")):
+                self.assertEqual(mod.reused_agy_session(topo, "term_b", {old_sid}), new_sid)
+
+            # Narrow 8-char prefix resolves uniquely via ~/.gemini/antigravity-cli/brain
+            (mod.AGY_CLI_DIR / "brain" / new_sid).mkdir(parents=True)
+            narrow_bar = "\n".join([
+                "Done.",
+                "model │ ctx ██░░ 25%",
+                "cwd ~/demo │ branch main │ id %s…" % new_sid[:8],
+            ])
+            with mock.patch.object(mod, "cmux", return_value=(0, json.dumps({"text": narrow_bar}), "")):
+                self.assertEqual(mod.reused_agy_session(topo, "term_b", {old_sid}), new_sid)
+
+            # End-to-end cmd_worker: new session accepted via status bar, stale old session rejected
+            lease = self._make_lease(now, lease_id="L_reused", kind="tab", scope_id="tab_b", name="worker-b")
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [lease]
+            with mock.patch.object(mod, "snapshot", return_value=topo), \
+                 mock.patch.object(mod, "cmux", return_value=(0, json.dumps({"text": full_bar}), "")), \
+                 mock.patch.object(mod, "flush_supervisor_batches", return_value=[]):
+                # Stale old session hook must be rejected
+                mod.cmd_worker(mod.argparse.Namespace(
+                    terminal="term_b", hook_harness="antigravity", hook_session=old_sid, hook_turn="1",
+                    agent_session=None, agy_session=None, claude_session=None, codex_session=None,
+                    tmux_pane=None, tmux_server="", session_name="", cwd="", exact_session_only=False,
+                ))
+                self.assertEqual(mod.read_registry()["leases"][0]["queue"], [])
+
+                # New live session hook must be accepted and queued
+                mod.cmd_worker(mod.argparse.Namespace(
+                    terminal="term_b", hook_harness="antigravity", hook_session=new_sid, hook_turn="2",
+                    agent_session=None, agy_session=None, claude_session=None, codex_session=None,
+                    tmux_pane=None, tmux_server="", session_name="", cwd="", exact_session_only=False,
+                ))
+                self.assertEqual(len(mod.read_registry()["leases"][0]["queue"]), 1)
+
+    def test_06_codex_idle_recap_ignored_without_false_missed_hook(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            def make_codex_screen(body):
+                lines = body.split("\n") + ["", "› Ask Codex to do anything"]
+                return {
+                    "text": "\n".join(lines),
+                    "cursor_row": len(lines) - 1,
+                    "cursor_col": 2,
+                    "cursor_visible": True,
+                }
+
+            base = "› fix parser\n• Updated parser.py and all tests pass."
+            with_recap = base + "\n↳ Recap: Updated parser.py; fixed stream disconnected and ran pytest."
+            with_wrapped_recap = (
+                base
+                + "\n↳ Recap: Updated parser.py and verified\n"
+                + "  all regression tests pass cleanly after idle."
+            )
+            c_base = mod.classify_terminal_screen(make_codex_screen(base))
+            c_recap = mod.classify_terminal_screen(make_codex_screen(with_recap))
+            c_wrap = mod.classify_terminal_screen(make_codex_screen(with_wrapped_recap))
+            self.assertEqual(c_base["digest"], c_recap["digest"])
+            self.assertEqual(c_base["digest"], c_wrap["digest"])
+            self.assertEqual(c_recap["screen_error"], "")
+            self.assertFalse(c_recap["long_grace"])
+
+            # Idle Codex screen after Stop hook getting ↳ Recap: appended must NOT renew TTL or wake missed_hook
+            target = {"id": "term_a", "kind": "terminal"}
+            lease = {"last_activity": 100.0}
+            mod.apply_target_observation(lease, target, {"status": "working", "digest": "w0", "input_at": 80}, 90, baseline_only=True)
+            mod.record_hook_arrival(lease, "term_a", 100, current_rev="10", current_digest=c_base["digest"])
+            lease["last_activity"] = 100.0
+            for t, cls in ((220, c_recap), (340, c_wrap)):
+                ev = mod.apply_target_observation(
+                    lease, target,
+                    {"status": "idle", "reason_key": "term_idle", "digest": cls["digest"], "input_at": 80}, t,
+                )
+                self.assertIsNone(ev)
+            self.assertEqual(lease["last_activity"], 100.0)
+            self.assertFalse(lease["targets"]["term_a"]["armed"])
+
+            # Genuine new assistant output after Recap IS preserved and changes digest
+            c_real = mod.classify_terminal_screen(make_codex_screen(with_recap + "\n• Applied second follow-up fix."))
+            self.assertNotEqual(c_base["digest"], c_real["digest"])
+
+            # Direct boundary checks: sibling indent, nested ↳ output, status bar reset, fullwidth colon
+            self.assertEqual(
+                mod._strip_codex_recap_lines(["• Done.", "  ↳ Recap: Idle summary line.", "  Sibling indented body line."]),
+                ["• Done.", "  Sibling indented body line."],
+            )
+            self.assertEqual(
+                mod._strip_codex_recap_lines(["• Done.", "  ↳ Recap: Idle summary line.", "  ↳ Follow-up tool output."]),
+                ["• Done.", "  ↳ Follow-up tool output."],
+            )
+            self.assertEqual(
+                mod._strip_codex_recap_lines([
+                    "• Done.", "↳ Recap: Idle summary", "  2 warnings", "  Real indented output after status",
+                ]),
+                ["• Done.", "  2 warnings", "  Real indented output after status"],
+            )
+            self.assertEqual(
+                mod._strip_codex_recap_lines(["• Done.", "  ↳ Recap：中文摘要", "    中文折行"]),
+                ["• Done."],
+            )
+
+    def test_07_orphan_wait_fifo_and_lock_cleanup_preserves_active_and_locked(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            mod.STATE.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            active_lease = self._make_lease(now, lease_id="active000001", backend="inbox",
+                                            kind="claude_session", scope_id="11112222-3333-4444-5555-666677778888")
+
+            # Create active, orphan-free, orphan-locked, and deliver lock files
+            active_fifo = mod.STATE / "wait-active000001.fifo"
+            active_lock = mod.STATE / "wait-active000001.lock"
+            orphan_fifo = mod.STATE / "wait-dead00000002.fifo"
+            orphan_lock = mod.STATE / "wait-dead00000002.lock"
+            held_fifo = mod.STATE / "wait-held00000003.fifo"
+            held_lock = mod.STATE / "wait-held00000003.lock"
+            deliver_lock = mod.STATE / "deliver-term_sup.lock"
+            sym_target = Path(td) / "keep-outside.txt"
+            sym_target.write_text("do not delete")
+            sym_lock = mod.STATE / "wait-symlink00004.lock"
+            sym_fifo = mod.STATE / "wait-symlink00004.fifo"
+            reg_not_fifo = mod.STATE / "wait-notfifo0005.fifo"
+
+            for fp in (active_fifo, orphan_fifo, held_fifo):
+                os.mkfifo(fp, 0o600)
+            for lp in (active_lock, orphan_lock, held_lock, deliver_lock):
+                lp.write_text("")
+            os.symlink(sym_target, sym_lock)
+            os.symlink(sym_target, sym_fifo)
+            reg_not_fifo.write_text("regular file, not a fifo")
+
+            reg = {"version": 1, "leases": [active_lease]}
+            with held_lock.open("rb") as held_fh:
+                fcntl.flock(held_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mod.tick(reg, None, now)
+                # Orphan unlocked files removed
+                self.assertFalse(orphan_fifo.exists())
+                self.assertFalse(orphan_lock.exists())
+                # Active lease, currently-locked wait files, deliver-*.lock, symlinks & non-FIFO files MUST remain
+                self.assertTrue(active_fifo.exists())
+                self.assertTrue(active_lock.exists())
+                self.assertTrue(held_fifo.exists())
+                self.assertTrue(held_lock.exists())
+                self.assertTrue(deliver_lock.exists())
+                self.assertTrue(sym_lock.is_symlink())
+                self.assertTrue(sym_fifo.is_symlink())
+                self.assertTrue(sym_target.exists())
+                self.assertEqual(sym_target.read_text(), "do not delete")
+                self.assertTrue(reg_not_fifo.exists())
+
+            # Once lock is released, next tick cleans held orphan files too
+            mod.tick(reg, None, now + 1)
+            self.assertFalse(held_fifo.exists())
+            self.assertFalse(held_lock.exists())
+
+            # cmd_stop removes lease and cleans its wait files
+            with mod.registry(write=True) as wreg:
+                wreg["leases"] = [active_lease]
+            with mock.patch.object(sys, "stdout", io.StringIO()):
+                mod.cmd_stop(mod.argparse.Namespace(all=False, id="active000001", supervisor=None))
+            self.assertFalse(active_fifo.exists())
+            self.assertFalse(active_lock.exists())
+
+    def test_08_timer_disk_script_mtime_staleness_reported_in_list_doctor_and_log(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            cur_mtime = mod.script_mtime()
+            lease = self._make_lease(now, lease_id="stale0000001", backend="inbox",
+                                     kind="claude_session", scope_id="11112222-3333-4444-5555-666677778888")
+            lease["timer_pid"] = 99999
+            lease["timer_script_mtime"] = cur_mtime - 60.0
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [lease]
+
+            with mock.patch.object(mod, "timer_alive", return_value=True):
+                self.assertTrue(mod.timer_is_stale(lease, cur_mtime))
+                # Pre-upgrade lease lacking timer_script_mtime falls back to created_at (both stale and fresh)
+                legacy_stale = self._make_lease(cur_mtime - 120.0, lease_id="legacy000001", backend="inbox",
+                                                kind="claude_session", scope_id="11112222-3333-4444-5555-666677778888")
+                legacy_stale["timer_pid"] = 99998
+                self.assertTrue(mod.timer_is_stale(legacy_stale, cur_mtime))
+                legacy_fresh = self._make_lease(cur_mtime + 10.0, lease_id="legacy000002", backend="inbox",
+                                                kind="claude_session", scope_id="11112222-3333-4444-5555-666677778888")
+                legacy_fresh["timer_pid"] = 99997
+                self.assertFalse(mod.timer_is_stale(legacy_fresh, cur_mtime))
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stdout", buf):
+                    mod.cmd_list(mod.argparse.Namespace(json=True))
+                listed = json.loads(buf.getvalue())
+                self.assertTrue(listed[0]["timer_stale"])
+                self.assertEqual(listed[0]["disk_script_mtime"], cur_mtime)
+
+                buf_doc = io.StringIO()
+                with mock.patch.object(sys, "stdout", buf_doc), \
+                     mock.patch.object(mod, "adapter_installed", return_value=True):
+                    with self.assertRaises(SystemExit) as cm:
+                        mod.cmd_doctor(mod.argparse.Namespace(tools="core"))
+                    self.assertEqual(cm.exception.code, 0)
+                self.assertIn("timers   stale", buf_doc.getvalue())
+                self.assertIn("stale0000001", buf_doc.getvalue())
+
+            # cmd_timer logs a one-time staleness notice when disk script mtime advances
+            mtimes = iter([1000.0, 1060.0])
+            with mock.patch.object(mod, "script_mtime", side_effect=lambda: next(mtimes, 1060.0)), \
+                 mock.patch.object(mod, "probe_lease_once", return_value=False):
+                mod.cmd_timer(mod.argparse.Namespace(id="stale0000001"))
+            self.assertTrue(mod.LOG.exists())
+            log_text = mod.LOG.read_text()
+            self.assertIn("predates script on disk", log_text)
+
+    def test_09_external_codex_session_state_and_inbox_roundtrip(self):
+        sid = "33334444-5555-6666-7777-88889999aaaa"
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            rollout = home / ".codex/sessions/2026/12/29" / ("rollout-20261229-%s.jsonl" % sid)
+            rollout.parent.mkdir(parents=True)
+            rollout.write_text(
+                json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "text": "working"}}) + "\n"
+                + json.dumps({"type": "event_msg", "payload": {"type": "token_count", "total": 100}}) + "\n"
+            )
+            with load_mod(td) as mod:
+                self.assertEqual(mod.codex_session_state(sid)["status"], "working")
+                with rollout.open("a") as fh:
+                    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "turn_aborted"}}) + "\n")
+                self.assertEqual(mod.codex_session_state(sid)["status"], "error")
+                with rollout.open("a") as fh:
+                    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete"}}) + "\n")
+                    fh.write(json.dumps({"type": "event_msg", "payload": {"type": "hook_completed"}}) + "\n")
+                st_done = mod.codex_session_state(sid)
+                self.assertEqual(st_done["status"], "idle")
+                self.assertEqual(st_done["reason_key"], "codex_done")
+
+            # End-to-end CLI: add --backend inbox --codex-session -> worker -> wait --ack -> stop
+            r_add = run_cli(td, "add", "--backend", "inbox", "--codex-session", sid, "--name", "ext-codex", "--ttl", "300")
+            self.assertEqual(r_add.returncode, 0, r_add.stdout + r_add.stderr)
+            self.assertIn("codex-session", r_add.stdout)
+            self.assertIn("already finished", r_add.stdout)
+
+            leases = json.loads(run_cli(td, "list", "--json").stdout)
+            self.assertEqual(len(leases), 1)
+            lid = leases[0]["id"]
+            self.assertEqual(leases[0]["scope"]["kind"], "codex_session")
+
+            r_worker = run_cli(td, "worker", "--codex-session", sid, "--hook-turn", "t-99")
+            self.assertEqual(r_worker.returncode, 0, r_worker.stdout + r_worker.stderr)
+
+            r_wait = run_cli(td, "wait", "--id", lid, "--timeout", "3", "--ack", "--json")
+            self.assertEqual(r_wait.returncode, 0, r_wait.stdout + r_wait.stderr)
+            ev = json.loads(r_wait.stdout)
+            self.assertIn("ext-codex", ev["text"])
+
+            self.assertEqual(run_cli(td, "stop", "--id", lid).returncode, 0)
+
+
 class TestPublicPrivacyHygiene(unittest.TestCase):
     def test_no_machine_paths_or_secret_tokens(self):
         forbidden = [

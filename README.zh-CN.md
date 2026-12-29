@@ -56,8 +56,8 @@
 
 | 维度 | `agent-watchdog` 的处理方式 |
 |---|---|
-| **按范围租约** | 支持盯单个 `cmux` 标签（`--tab`）、整个工作区（`--workspace`）、外部 Antigravity 会话（`--agy-session <UUID>`）及 Antigravity IDE / VS Code 内外部 Claude Code 会话（`--claude-session <UUID>`） |
-| **钩子优先 + 本地探活兜底** | 轮次结束钩子为主，租约计时进程每 2 分钟（`--probe 120`）纯本地只读探活一次（绝不向目标发按键、不调用模型），自动捕获断连报错（如 Codex `stream disconnected`、Claude `API Error: fetch failed`）、漏钩子空闲与停滞（`--stall 1800`，`Compacting`/`xhigh` 宽限 90 分钟） |
+| **按范围租约** | 支持盯单个 `cmux` 标签或 `tmux` 窗口（`--tab`）、`tmux` 面板（`--pane`）、整个工作区/会话（`--workspace`），以及外部会话 UUID（`--claude-session`、`--codex-session`、`--agy-session`） |
+| **钩子优先 + 本地探活兜底** | 轮次结束钩子为主（内置子代理与嵌套/非交互 CLI 调用链过滤、有界 `(session, turn)` 去重与复用终端会话底栏核对），租约计时进程每 2 分钟（`--probe 120`）纯本地只读探活一次（绝不向目标发按键、不调用模型），自动捕获断连报错（如 Codex `stream disconnected`、Claude `API Error: fetch failed`）、漏钩子空闲与停滞（`--stall 1800`，活跃 `Compacting`/`xhigh`/测试宽限 90 分钟），忽略已完成旋转总结行、窗口缩放与 Codex 静置 `↳ Recap:` 刷屏，并支持长寿 `timer` 磁盘脚本更新感知 |
 | **多终端互通后端** | 原生支持 **`cmux 2.0+`**（终端与对话标签）、通用 **`tmux`**（macOS/Linux 任意终端：Terminal.app、iTerm2、Ghostty、WezTerm、VS Code 终端、SSH）以及 **普通终端 `inbox`（`wait`/`ack`）** 无复用器模式 |
 | **草稿感知与排队** | 键入前校验光标、提示符、分隔线/占位语与 `End` 键回读（兼容 Claude Code IDE `[⧉ ...]` 徽章、多行草稿与附件草稿），检测到草稿或忙碌时先排队，空闲后再补送 |
 | **三段式短锁并发** | 登记表短锁 + 每监军独立投递锁 + 序号扣减队列，合并并发唤醒且绝不误删投递期间新到达的事件 |
@@ -74,7 +74,7 @@
 |---|---|---|
 | **`tmux`** | macOS/Linux 任意终端（Terminal.app、iTerm2、Ghostty、WezTerm、VS Code、SSH） | 通过 `$TMUX_PANE` 自动识别；支持 `--pane`、`--tab`（窗口多面板）、`--workspace`（会话）、只读 `capture-pane` 探活、草稿/复制模式/`synchronize-panes` 保守拦截与 `send-keys` 唤醒 |
 | **`cmux`** | `cmux 2.0+`（支持 `session current snapshot`） | 完整终端与原生对话标签监督、`End` 键草稿回读校验与 `cmux attention` 提醒 |
-| **`inbox`** | 任意普通终端（无需安装 `cmux` 或 `tmux`） | 配合 `--claude-session <uuid>` / `--agy-session <uuid>`，唤醒事件写入 `$STATE/inbox/` 并触发系统通知，另一终端用 `agent-watchdog wait --ack` 阻塞接收 |
+| **`inbox`** | 任意普通终端（无需安装 `cmux` 或 `tmux`） | 配合 `--claude-session <uuid>` / `--codex-session <uuid>` / `--agy-session <uuid>`，唤醒事件写入 `$STATE/inbox/` 并触发系统通知，到期或停盯自动回收孤儿 `wait-*.fifo`/`.lock`，另一终端用 `agent-watchdog wait --ack` 阻塞接收 |
 
 ### 1. 安装 CLI
 
@@ -116,6 +116,7 @@ agent-watchdog add --workspace "release-prep"
 
 # 在任意普通终端中（无需 cmux/tmux，inbox + wait/ack 模式）
 agent-watchdog add --backend inbox --claude-session "11112222-3333-4444-5555-666677778888" --name "ide-fix"
+agent-watchdog add --backend inbox --codex-session "33334444-5555-6666-7777-88889999aaaa" --name "codex-fix"
 agent-watchdog wait --ack                       # 阻塞等待完工/断连/停滞唤醒
 
 # 盯守外部 Antigravity 桌面 App / IDE 会话（cmux / tmux / inbox 均支持）
@@ -136,9 +137,9 @@ agent-watchdog stop
 
 在临时 cmux 工作区中，用模拟终端和日志回放核对了断连、忙时排队、空闲补送、迟到钩子与跨轮漏报。未主动切断实际模型连接。
 
-本公开仓库 `v0.3.0` 的全部 6 端适配器与三套终端后端（`cmux` / `tmux` / `inbox`）均已通过 **43 项全隔离单元/回归测试**（临时 `HOME`、封闭模拟 `cmux`/`tmux`、Python 3.9 与 3.12+、含空格路径实跑、兄弟钩子防误删、`tmux` 多面板与草稿/复制模式防护、普通终端 `inbox` `wait`/`ack`、断连/漏钩子/停滞探活及外部 `--claude-session` / `--agy-session` 状态机）。为避免把私有原版历史实测与独立公开版混淆，下表如实区分来源与公开版当前测试范围：
+本公开仓库的全部 6 端适配器与三套终端后端（`cmux` / `tmux` / `inbox`）均已通过 **52 项全隔离单元/回归测试**（临时 `HOME`、封闭模拟 `cmux`/`tmux`、Python 3.9 与 3.12+、含空格路径实跑、兄弟钩子防误删、`tmux` 多面板与草稿/复制模式防护、普通终端 `inbox` `wait`/`ack`、完成行与缩放去重探活、子代理与嵌套 CLI 调用链过滤及有界轮次去重、复用终端 Antigravity 会话核对、Codex `↳ Recap:` 静置防护、孤儿 `wait-*.fifo`/`.lock` 自动清理、长寿 `timer` 磁盘更新感知及外部 `--claude-session` / `--codex-session` / `--agy-session` 状态机）。为避免把私有原版历史实测与独立公开版混淆，下表如实区分来源与公开版当前测试范围：
 
-| 工具 | 适配器 ID | 配置文件 | 钩子事件 | 公开版 `v0.2.2` 验证状态与边界 |
+| 工具 | 适配器 ID | 配置文件 | 钩子事件 | 公开版验证状态与边界 |
 |---|---|---|---|---|
 | **Claude Code** | `claude` | `~/.claude/settings.json` | `hooks.Stop` | **核心 · 隔离单测已过**（核心逻辑迁移自此前在 `cmux 2.0` 实机验证过的私有原版；抽离后的公开版自身真机 E2E 待补测） |
 | **Codex** | `codex` | `~/.codex/hooks.json` | `hooks.Stop` | **核心 · 隔离单测已过**（核心逻辑迁移自此前在 `cmux 2.0` 与 `acpmux` 池实机验证过的私有原版；既有旧会话需重启一次；公开版自身真机 E2E 待补测） |
@@ -168,7 +169,7 @@ agent-watchdog stop
 `agent-watchdog` 将**唤醒触发（CLI）**与**核验打回（监军 AI 规则）**分层解耦：
 
 1. **先落盘租约、再查终态**：消除“刚检查时还在跑、登记前两秒刚结束”的漏唤醒窗口。
-2. **极速钩子路径**：无活跃租约时 `<40ms` 返回退出码 0；有租约时只派生一次性后台 worker，绝不卡住宿主 Agent。
+2. **轻量非阻塞钩子路径**：无活跃租约时直接以退出码 0 返回（标准库单文件 Python 空租约钩子在 `/usr/bin/python3` 3.9 上典型约 ~70–170ms，Python 3.12 约 ~40ms，远低于 3s/5s 钩子超时门槛）；有租约时先过滤子代理负载与嵌套/非交互 CLI 子任务（`-p`/`exec`/`AGENT_WATCHDOG_SUBTASK=1`），再派生一次性后台 worker 按有界 `(session, turn)` 去重处理，绝不卡住宿主 Agent。
 3. **草稿安全门禁**：终端侧核对光标、提示符、分隔线/占位语与 `End` 键回读；对话侧核对 `session-idle-facts-v1`、`hasDraft` 与附件草稿清单，有任何不确定即保守入队并请求关注。
 4. **线索与指令分离**：唤醒语明确标注只是线索，不把外部钩子负载当作写操作指令；监军先跑 `agent-watchdog list` 核对租约再只读验收。
 
@@ -179,17 +180,20 @@ agent-watchdog stop
 | `agent-watchdog adapters [--json]` | 查看全部 6 端适配器、配置路径、安装状态与验证级别 |
 | `agent-watchdog install [--tools auto\|core\|all\|a,b] [--dry-run]` | 幂等安装轮次结束钩子（默认 `auto`；支持只读预览与改前自动备份） |
 | `agent-watchdog uninstall [--tools all\|a,b] [--dry-run]` | 仅移除本工具钩子，保留同组/同文件中的其他钩子 |
-| `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | 核对目标范围（默认 `auto`）的钩子状态、`cmux` 快照能力与当前租约数 |
-| `agent-watchdog add --tab <目标> \| --workspace <目标> \| --agy-session <UUID> \| --claude-session <UUID>` | 登记或续期租约（支持 `--ttl`、`--probe`、`--stall`、`--supervisor`、`--name`） |
-| `agent-watchdog list [--json]` | 执行到期/关闭检查并列出租约、待验队列与上次唤醒 |
-| `agent-watchdog stop [--id <租约> \| --all]` | 注销租约（不按 PID 盲杀，避免误伤复用 PID 的进程） |
-| `agent-watchdog tick` | 仅执行到期与范围关闭检查 |
+| `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | 核对目标范围（默认 `auto`）的钩子状态、`cmux`/`tmux`/`inbox` 后端就绪情况、当前租约数与长寿 `timer` 磁盘脚本一致性 |
+| `agent-watchdog add --pane <ID> \| --tab <目标> \| --workspace <目标> \| --claude-session <UUID> \| --codex-session <UUID> \| --agy-session <UUID>` | 登记或续期租约（支持 `--backend`、`--ttl`、`--probe`、`--stall`、`--supervisor`、`--name`） |
+| `agent-watchdog list [--json]` | 执行到期/关闭检查并列出租约、待验队列、`timer` 过期状态与上次唤醒 |
+| `agent-watchdog wait [--id <租约>] [--timeout <秒>] [--ack] [--json]` | 阻塞等待 `inbox` 唤醒事件（超时返回退出码 `2`） |
+| `agent-watchdog ack (--id <租约> \| --all)` | 确认已收到的 `inbox` 唤醒事件 |
+| `agent-watchdog stop [--id <租约> \| --all]` | 注销租约并回收孤儿 `wait-*.fifo`/`.lock` 文件（不按 PID 盲杀，避免误伤复用 PID 的进程） |
+| `agent-watchdog tick` | 仅执行到期、范围关闭与孤儿 wait 文件清理检查 |
 | `agent-watchdog version` | 显示版本号 |
 
 **环境变量：**
 - `AGENT_WATCHDOG_STATE_DIR`：状态目录（默认 `~/.local/state/agent-watchdog`）
 - `AGENT_WATCHDOG_LANG`：唤醒语语言，`en`（默认）或 `zh`（`【监军唤醒】...`）
 - `AGENT_WATCHDOG_PYTHON`：指定 Python 解释器路径
+- `AGENT_WATCHDOG_SUBTASK`：在自定义包装脚本中设为 `1` 可显式标记子任务调用，防止误继承父终端租约
 
 ## 本地优先 Agent 工具链系列
 
