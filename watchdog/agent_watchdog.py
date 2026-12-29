@@ -1729,7 +1729,14 @@ def supervisor_bound(topo, sup, backend="cmux"):
             return False
         return topo.terms[key].get("lifecycle") == "running"
     if not key.startswith("conv:"):
-        return bool(topo.tabs.get(sup.get("tab")))
+        tab = topo.tabs.get(sup.get("tab"))
+        if not tab or (tab.get("content_id") and tab["content_id"] != key):
+            return False
+        if sup.get("session"):
+            sessions = topo.terminal_identity(key)[1]
+            if sessions and sessions != {sup["session"]}:
+                return False
+        return True
     binding = topo.conversation_binding(sup.get("tab"))
     return bool(binding and "conv:" + binding["session"] == key)
 
@@ -2497,12 +2504,12 @@ def observe_target(topo, target, now):
 
     cls = classify_terminal_screen(screen)
     idle_marker, screen_size = _idle_terminal_view(term, screen)
-    # Priority: explicit disconnect/error > idle/done > working (working NEVER masks disconnect banner).
+    # A visible prompt cannot override active work, and work cannot mask disconnects.
     if cls["screen_error"]:
         return {"status": "error", "reason": cls["screen_error"], "reason_key": "disconnect",
                 "screen_size": screen_size,
                 "digest": cls["digest"], "stream_rev": stream_rev, "input_at": input_at, "long_grace": False}
-    if not cls["active_spinner"] and (
+    if not cls["active_spinner"] and ps_state != "busy" and ag_state != "working" and (
         (cls["prompt_idle"] and (out_age is None or out_age >= 5))
         or (ag_state in ("idle", "done") and ps_state in (None, "idle"))
     ):
@@ -2897,12 +2904,15 @@ def supervisor_state(topo, sup, backend="cmux"):
         if fallback is not None:
             return fallback
         return "gone", "supervisor agent ended"
-    status = rows[0].get("status") or rows[0].get("state")
-    if status == "ended":
+    status = str(rows[0].get("status") or rows[0].get("state") or "").lower()
+    if status in ("ended", "exited"):
         return "gone", "supervisor agent ended"
+    prog = program_agent_state(topo, term_id)
     if status in ("idle", "done"):
+        if prog is not None and prog[0] != "idle":
+            return prog
         return "idle", status
-    return "busy", status
+    return "busy", status or "busy"
 
 
 def display_width(text):
@@ -2932,6 +2942,65 @@ def claude_ide_badge_col(line):
     if end < 0 or end + 1 >= len(line) or line[end + 1] not in (" ", "\xa0"):
         return None
     return display_width(line[:end + 2])
+
+
+CODEX_CTX_FULL_RE = re.compile(
+    r"^\s*\S[^·]*?\s·\s*Context\s+\d+%\s+used\s*·\s*(?:~?/(?:[^·]*?\S)?)\s*·\s*"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*·\s*\d+[KM]\s+window\s*$",
+    re.IGNORECASE,
+)
+
+CODEX_UUID_TAIL_RE = re.compile(r"(?:^|\s·\s)[0-9a-f-]{1,35}$", re.IGNORECASE)
+CODEX_UUID_HEAD_RE = re.compile(r"^[0-9a-f-]{1,35}(?:\s*·(?:\s|$)|$)", re.IGNORECASE)
+CODEX_WIN_TAIL_RE = re.compile(r"\s·\s\d+[KM]$", re.IGNORECASE)
+
+
+def _join_codex_ctx_line(prev, nb):
+    """Join status lines only at known field boundaries or a split UUID."""
+    if prev.endswith("·") or nb.startswith("·"):
+        return prev + " " + nb
+    if prev.endswith("/"):
+        return prev + nb
+    if CODEX_UUID_TAIL_RE.search(prev) and CODEX_UUID_HEAD_RE.match(nb):
+        return prev + nb
+    if CODEX_WIN_TAIL_RE.search(prev) and nb.lower() == "window":
+        return prev + " " + nb
+    return None
+
+
+def codex_below_ok(below_rows, session=""):
+    """Accept known status bars. Wrapped fields must form a complete row with a matching session."""
+    bad_re = re.compile(r"\[(?:Image|Attachment|File|Pasted)\b|📎|\b(?:queued|pending permission)\b", re.I)
+    if any(bad_re.search(line) or AGY_ACTIVE_BOARD_RE.search(line) or ACTIVE_SPINNER_RE.search(line)
+           for line in below_rows):
+        return False, "background work, queued messages or attachments"
+    i = 0
+    while i < len(below_rows):
+        raw = below_rows[i]
+        i += 1
+        if not raw.strip():
+            continue
+        if not STATUS_BAR_RE.search(raw):
+            return False, "unknown content below prompt"
+        if "·" not in raw or not re.search(r"Context\s+\d+%\s+used", raw, re.I):
+            continue
+        joined = raw.strip()
+        match = CODEX_CTX_FULL_RE.fullmatch(joined)
+        j = i
+        while not match and j < min(i + 4, len(below_rows)):
+            nxt = below_rows[j]
+            if not nxt.startswith("  ") or not nxt.strip() or STATUS_BAR_RE.search(nxt):
+                break
+            joined = _join_codex_ctx_line(joined, nxt.strip())
+            if joined is None:
+                break
+            match = CODEX_CTX_FULL_RE.fullmatch(joined)
+            j += 1
+        if match:
+            if session and match[1].lower() != session:
+                return False, "Codex status bar session does not match the target"
+            i = j
+    return True, ""
 
 
 def empty_prompt_line(line, col):
@@ -2973,7 +3042,8 @@ def prompt_cursor_from_screen(screen):
     if not empty_prompt_line(line, col) or background_active(rows, row):
         return None
     if line[0] == "›":
-        return col if all(not b.strip() or STATUS_BAR_RE.search(b) for b in rows[row + 1:]) else None
+        ok, _ = codex_below_ok(rows[row + 1:])
+        return col if ok else None
     for below in rows[row + 1:]:
         text = below.strip()
         if not text:
@@ -2998,7 +3068,8 @@ def prompt_cursor(term_id):
     if not empty_prompt_line(line, col) or background_active(rows, row):
         return None
     if line[0] == "›":
-        return col if all(not b.strip() or STATUS_BAR_RE.search(b) for b in rows[row + 1:]) else None
+        ok, _ = codex_below_ok(rows[row + 1:])
+        return col if ok else None
     for below in rows[row + 1:]:
         text = below.strip()
         if not text:
@@ -3070,9 +3141,16 @@ def deliver_batch(leases, topo, wait=False):
 
     state, detail = supervisor_state(ltopo, sup, backend)
     if wait:
-        deadline = time.time() + 4.0
-        while state == "busy" and time.time() < deadline:
-            time.sleep(0.3)
+        deadline = time.monotonic() + 4.0
+        delay = 0.3
+        while state == "busy" and time.monotonic() < deadline:
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+            if detail.startswith("program_status:"):
+                # An end hook can precede the idle UI. Agent list cannot refresh a cached program status.
+                ltopo = snapshot()
+                if ltopo is None:
+                    break
+                delay *= 2
             state, detail = supervisor_state(ltopo, sup, backend)
     if state == "gone":
         return {lease["id"]: ("gone", detail) for lease in leases}
@@ -3677,7 +3755,7 @@ def cmux_target_lock(term_id):
         yield
 
 
-def _cmux_trusted_empty_prompt(screen, harnesses):
+def _cmux_trusted_empty_prompt(screen, harnesses, session=""):
     if (not isinstance(screen, dict) or screen.get("cursor_visible") is not True
             or screen.get("in_mode") or screen.get("sync_panes") or screen.get("dead")):
         return False, "cursor invisible or terminal not in regular input mode"
@@ -3693,7 +3771,9 @@ def _cmux_trusted_empty_prompt(screen, harnesses):
         return False, "draft or unrecognized placeholder"
     if background_active(rows, row):
         return False, "background work still active"
-    closed = mark == "›"
+    if mark == "›":
+        return codex_below_ok(rows[row + 1:], session)
+    closed = False
     for raw in rows[row + 1:]:
         b = raw.strip()
         if not b:
@@ -3847,7 +3927,7 @@ def _inspect_cmux_reply_candidate(reg, topo, args_id, target_term, target_sessio
         return None, "target screen still shows an active spinner"
     if not cls["digest"]:
         return None, "target screen lacks a verifiable turn output digest"
-    ok_prompt, prompt_err = _cmux_trusted_empty_prompt(screen, harnesses)
+    ok_prompt, prompt_err = _cmux_trusted_empty_prompt(screen, harnesses, req_sid)
     if not ok_prompt:
         return None, prompt_err
 

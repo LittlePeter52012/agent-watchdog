@@ -2,6 +2,7 @@
 import fcntl
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "watchdog" / "agent_watchdog.py"
 SUP, TARGET = "term_" + "a" * 32, "term_" + "b" * 32
@@ -115,6 +117,96 @@ class TestCmuxReply(unittest.TestCase):
                     child.communicate(timeout=5)
                     self.assertEqual(child.returncode, 0 if release else 4)
                     self.assertEqual((self.home / "locked").exists(), not release)
+
+    def test_codex_wrapped_status_and_drafts(self):
+        self.agent["extra"]["agent"] = self.status["app"] = "codex"
+        self.screen.update(cursor_row=1, cursor_col=2)
+        self.screen["text"] = "Result\n› Ask Codex to do anything"
+        self.save()
+        lid = self.lease("--allow-reply")
+        for lines in [
+            ["  GPT-6.3 Astra persistent · Context 56% used · ~/", "  Desktop · " + SESSION + " ·",
+             "  258K window", "  ← for agents   ∞ Persistent · ⚠ 3 · f2"],
+            ["  GPT-6.3 Astra persistent · Context 45% used · ~/Desktop · " + SESSION[:24],
+             "  " + SESSION[24:] + " · 258K window", "  ← for agents | ? for shortcuts"],
+        ]:
+            prefix = "Result\n› Ask Codex to do anything\n\n"
+            self.screen["text"] = prefix + "\n".join(lines)
+            self.save()
+            self.token(lid)
+            self.screen["text"] = self.screen["text"].replace(SESSION[:8], OWNER[:8])
+            self.save()
+            self.assertNotEqual(self.reply(lid).returncode, 0)
+            for tail in [lines + ["  save this"], lines[:1] + ["  1 queued"] + lines[1:],
+                         lines[:1] + ["  save my draft"] + lines[1:], lines[:1] + ["  save this later"],
+                         ["  Draft"] + lines, lines + ["  [Image 1]"]]:
+                self.screen["text"] = prefix + "\n".join(tail)
+                self.save()
+                self.assertNotEqual(self.reply(lid).returncode, 0)
+        self.assertFalse((self.home / "sent").exists())
+
+    def test_working_program_overrides_idle_agent_and_visible_prompt(self):
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            wd = runpy.run_path(str(SCRIPT))
+        self.status.update(app="codex", state="working")
+        self.extra.update(last_output={"at_ms": 1000})
+        self.agent["extra"]["agent"] = "codex"
+        topo = wd["Topology"](self.scene["snapshot"])
+        sup = dict(terminal=TARGET, tab="tab_b")
+        target = dict(id=TARGET, kind="terminal")
+        screen = dict(self.screen, text="Result\n\n› Ask Codex to do anything")
+        def cmux(*args, **kw):
+            if args[1:3] == ("agent", "list"):
+                return 0, json.dumps([self.agent]), ""
+            if "screen" in args:
+                return 0, json.dumps(screen), ""
+            self.fail(args)
+        with mock.patch.dict(wd["supervisor_state"].__globals__, cmux=cmux):
+            self.assertEqual(wd["supervisor_state"](topo, sup)[0], "busy")
+            self.assertEqual(wd["observe_target"](topo, target, time.time())["status"], "working")
+            self.status["state"] = "done"
+            self.assertEqual(wd["supervisor_state"](topo, sup)[0], "idle")
+            self.assertEqual(wd["observe_target"](topo, target, time.time())["status"], "idle")
+
+    def test_pending_wake_uses_fresh_status_at_supervisor_stop(self):
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            wd = runpy.run_path(str(SCRIPT))
+        self.status["state"] = "working"
+        stale = wd["Topology"](self.scene["snapshot"])
+        fresh = wd["Topology"](json.loads(json.dumps(self.scene["snapshot"])))
+        fresh.terms[TARGET]["extra"]["program_status"][0]["state"] = "done"
+        lease = dict(id="333333333333", backend="cmux", supervisor=dict(terminal=TARGET, tab="tab_b"),
+                     queue=[dict(terminal=SUP, name="test", count=1, kind="turn_end", at=time.time())])
+        def cmux(*args, **kw):
+            if args[1:3] == ("agent", "list"):
+                return 0, json.dumps([self.agent]), ""
+            if "screen" in args:
+                return 0, json.dumps(self.screen), ""
+            if "keys" in args or "send" in args:
+                return 0, "{}", ""
+            self.fail(args)
+        for topo, result in [(fresh, "sent"), (None, "queued")]:
+            refresh = mock.Mock(return_value=topo)
+            channel = mock.Mock(side_effect=cmux)
+            with mock.patch.dict(wd["deliver_batch"].__globals__, cmux=channel, snapshot=refresh, log=mock.Mock()):
+                outcome = wd["deliver_batch"]([lease], stale, wait=True)
+            self.assertEqual(outcome[lease["id"]][0], result)
+            refresh.assert_called_once()
+            self.assertEqual(sum("send" in c.args for c in channel.call_args_list), int(result == "sent"))
+
+    def test_supervisor_change_does_not_redirect_queued_wakes(self):
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            wd = runpy.run_path(str(SCRIPT))
+        topo = wd["Topology"](self.scene["snapshot"])
+        sup = dict(terminal=SUP, tab="tab_a", session=OWNER)
+        self.assertTrue(wd["supervisor_bound"](topo, sup))
+        topo.tabs["tab_a"]["content_id"] = TARGET
+        self.assertFalse(wd["supervisor_bound"](topo, sup))
+        topo.tabs["tab_a"]["content_id"] = SUP
+        topo.agents[0]["extra"]["agent_session_id"] = SESSION
+        self.assertFalse(wd["supervisor_bound"](topo, sup))
+        topo.agents.clear()
+        self.assertTrue(wd["supervisor_bound"](topo, sup))
 
     def test_opt_in_binding_and_revocation(self):
         lid = self.lease()

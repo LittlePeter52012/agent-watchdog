@@ -16,6 +16,7 @@ All notable changes to `agent-watchdog` are documented here.
 - Deliver completion events to both a matching tab and an exact session lease. Ignore nested tasks, stale session identities and replayed turns.
 - Distinguish active background work from an idle prompt and ignore recap and resize noise.
 - Return the oldest unacknowledged inbox event and advance only the selected lease, including concurrent readers and events with equal timestamps.
+- Recognize wrapped Codex status lines in narrow terminals. Keep wakeups queued during conflicting activity signals and stop routing them after a confirmed supervisor rebind.
 - Keep drafts intact when the cursor is at the start of a message. Suppress late replays of background hooks.
 - Preserve unrelated files and locked waiters during orphan cleanup.
 - Route Cursor stop notifications without a transcript and identify Gemini CLI events separately from Antigravity.
