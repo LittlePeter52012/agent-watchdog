@@ -1,4 +1,5 @@
 """End-to-end cmux reply checks with a fake CLI, a temporary HOME and no live terminal."""
+import fcntl
 import json
 import os
 import subprocess
@@ -15,17 +16,25 @@ OWNER = "11111111-1111-4111-8111-111111111111"
 SESSION = "22222222-2222-4222-8222-222222222222"
 BODY = "Verify the second item again."
 FAKE = r'''#!/usr/bin/env python3
-import json, sys, fcntl
+import fcntl, json, signal, sys
 from pathlib import Path
 root = Path.home()
 scene = json.loads((root / "scene").read_text())
 args = sys.argv[1:]
+def blocked(*_):
+    (root / "locked").touch()
+    sys.exit(4)
+signal.signal(signal.SIGALRM, blocked)
 for lock in root.glob(".local/state/*/leases.lock"):
     with lock.open("a") as fh:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            (root / "locked").touch()
+            # A timer can finish a concurrent write. A caller waiting for this child cannot.
+            print("registry busy", file=sys.stderr, flush=True)
+            signal.alarm(1)
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            signal.alarm(0)
 if args == ["--json", "session", "current", "snapshot"]:
     print(json.dumps(scene["snapshot"]))
 elif args[1:2] == ["terminal"] and args[3:5] == ["screen", "read"]:
@@ -90,6 +99,22 @@ class TestCmuxReply(unittest.TestCase):
         res = self.reply(lid)
         self.assertEqual(res.returncode, 0, res.stderr)
         return json.loads(res.stdout)["turn"]
+
+    def test_registry_probe_distinguishes_a_writer_from_a_blocked_caller(self):
+        lock = self.home / ".local/state/fixture/leases.lock"
+        lock.parent.mkdir(parents=True)
+        cmd = [self.env["CMUX_TUI_CLI"], "--json", "session", "current", "snapshot"]
+        for release in (True, False):
+            with lock.open("a") as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                with subprocess.Popen(cmd, env=self.env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) as child:
+                    self.assertEqual(child.stderr.readline().strip(), "registry busy")
+                    if release:
+                        fcntl.flock(fh, fcntl.LOCK_UN)
+                    child.communicate(timeout=5)
+                    self.assertEqual(child.returncode, 0 if release else 4)
+                    self.assertEqual((self.home / "locked").exists(), not release)
 
     def test_opt_in_binding_and_revocation(self):
         lid = self.lease()
