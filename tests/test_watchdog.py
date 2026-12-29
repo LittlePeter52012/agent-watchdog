@@ -2229,6 +2229,306 @@ class TestReliabilityAndSubtaskHardening(unittest.TestCase):
 
             self.assertEqual(run_cli(td, "stop", "--id", lid).returncode, 0)
 
+    def test_10_hook_cmux_env_exact_external_uuid_inbox_roundtrip(self):
+        codex_sid = "44445555-6666-7777-8888-99990000bbbb"
+        claude_sid = "55556666-7777-8888-9999-00001111cccc"
+        agy_sid = "66667777-8888-9999-0000-11112222dddd"
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            codex_rollout = home / ".codex/sessions/2026/12/29" / ("rollout-20261229-%s.jsonl" % codex_sid)
+            codex_rollout.parent.mkdir(parents=True)
+            codex_rollout.write_text(json.dumps({"type": "event_msg", "payload": {"type": "task_complete"}}) + "\n")
+
+            claude_log = home / ".claude/projects/demo" / ("%s.jsonl" % claude_sid)
+            claude_log.parent.mkdir(parents=True)
+            claude_log.write_text(json.dumps({"type": "system", "subtype": "turn_duration", "uuid": "u-1"}) + "\n")
+
+            agy_log = home / ".gemini/antigravity/brain" / agy_sid / ".system_generated/logs/transcript_full.jsonl"
+            agy_log.parent.mkdir(parents=True)
+            agy_log.write_text(json.dumps({"step_index": 1, "type": "MODEL_RESPONSE", "status": "DONE"}) + "\n")
+
+            # 1) Codex inbox lease under CMUX_TUI_TERMINAL_ID via real `hook` entry + control without env
+            r_add = run_cli(td, "add", "--backend", "inbox", "--codex-session", codex_sid, "--name", "cmux-codex", "--ttl", "300")
+            self.assertEqual(r_add.returncode, 0, r_add.stdout + r_add.stderr)
+            lid_codex = json.loads(run_cli(td, "list", "--json").stdout)[0]["id"]
+
+            codex_payload_t1 = json.dumps({
+                "session_id": codex_sid,
+                "turn_id": "turn-cmux-1",
+                "transcript_path": str(codex_rollout),
+                "cwd": "/tmp/demo",
+            })
+            r_hook = run_cli(td, "hook", stdin_data=codex_payload_t1, extra_env={"CMUX_TUI_TERMINAL_ID": "term_cmux_1"})
+            self.assertEqual(r_hook.returncode, 0, r_hook.stdout + r_hook.stderr)
+            r_wait = run_cli(td, "wait", "--id", lid_codex, "--ack", "--timeout", "2", "--json")
+            self.assertEqual(r_wait.returncode, 0, r_wait.stdout + r_wait.stderr)
+            self.assertIn("cmux-codex", json.loads(r_wait.stdout)["text"])
+
+            # Duplicate same (session, turn) must be suppressed
+            r_dup = run_cli(td, "hook", stdin_data=codex_payload_t1, extra_env={"CMUX_TUI_TERMINAL_ID": "term_cmux_1"})
+            self.assertEqual(r_dup.returncode, 0, r_dup.stdout + r_dup.stderr)
+            self.assertEqual(run_cli(td, "wait", "--id", lid_codex, "--ack", "--timeout", "1", "--json").returncode, 2)
+
+            # Control without CMUX_TUI_TERMINAL_ID on new turn also delivers and dedupes
+            codex_payload_t2 = json.dumps({
+                "session_id": codex_sid,
+                "turn_id": "turn-plain-2",
+                "transcript_path": str(codex_rollout),
+                "cwd": "/tmp/demo",
+            })
+            self.assertEqual(run_cli(td, "hook", stdin_data=codex_payload_t2).returncode, 0)
+            r_wait2 = run_cli(td, "wait", "--id", lid_codex, "--ack", "--timeout", "2", "--json")
+            self.assertEqual(r_wait2.returncode, 0, r_wait2.stdout + r_wait2.stderr)
+            self.assertIn("cmux-codex", json.loads(r_wait2.stdout)["text"])
+            self.assertEqual(run_cli(td, "hook", stdin_data=codex_payload_t2).returncode, 0)
+            self.assertEqual(run_cli(td, "wait", "--id", lid_codex, "--ack", "--timeout", "1", "--json").returncode, 2)
+            self.assertEqual(run_cli(td, "stop", "--id", lid_codex).returncode, 0)
+
+            # 2) Claude Stop under CMUX_TUI_TERMINAL_ID delivers; non-Stop event is ignored
+            self.assertEqual(
+                run_cli(td, "add", "--backend", "inbox", "--claude-session", claude_sid, "--name", "cmux-claude", "--ttl", "300").returncode,
+                0,
+            )
+            lid_claude = json.loads(run_cli(td, "list", "--json").stdout)[0]["id"]
+            claude_pre = json.dumps({
+                "session_id": claude_sid,
+                "prompt_id": "p-pre",
+                "transcript_path": str(claude_log),
+                "hook_event_name": "PreToolUse",
+            })
+            self.assertEqual(run_cli(td, "hook", stdin_data=claude_pre, extra_env={"CMUX_TUI_TERMINAL_ID": "term_cmux_1"}).returncode, 0)
+            self.assertEqual(run_cli(td, "wait", "--id", lid_claude, "--ack", "--timeout", "1", "--json").returncode, 2)
+
+            claude_stop = json.dumps({
+                "session_id": claude_sid,
+                "prompt_id": "p-1",
+                "transcript_path": str(claude_log),
+                "hook_event_name": "Stop",
+            })
+            self.assertEqual(run_cli(td, "hook", stdin_data=claude_stop, extra_env={"CMUX_TUI_TERMINAL_ID": "term_cmux_1"}).returncode, 0)
+            r_wait_cl = run_cli(td, "wait", "--id", lid_claude, "--ack", "--timeout", "2", "--json")
+            self.assertEqual(r_wait_cl.returncode, 0, r_wait_cl.stdout + r_wait_cl.stderr)
+            self.assertIn("cmux-claude", json.loads(r_wait_cl.stdout)["text"])
+            self.assertEqual(run_cli(td, "hook", stdin_data=claude_stop, extra_env={"CMUX_TUI_TERMINAL_ID": "term_cmux_1"}).returncode, 0)
+            self.assertEqual(run_cli(td, "wait", "--id", lid_claude, "--ack", "--timeout", "1", "--json").returncode, 2)
+            self.assertEqual(run_cli(td, "stop", "--id", lid_claude).returncode, 0)
+
+            # 3) Antigravity Stop under CMUX_TUI_TERMINAL_ID delivers; non-is_agy payload is ignored
+            self.assertEqual(
+                run_cli(td, "add", "--backend", "inbox", "--agy-session", agy_sid, "--name", "cmux-agy", "--ttl", "300").returncode,
+                0,
+            )
+            lid_agy = json.loads(run_cli(td, "list", "--json").stdout)[0]["id"]
+            non_agy = json.dumps({
+                "conversation_id": agy_sid,
+                "hook_event_name": "stop",
+            })
+            self.assertEqual(run_cli(td, "hook", stdin_data=non_agy, extra_env={"CMUX_TUI_TERMINAL_ID": "term_cmux_1"}).returncode, 0)
+            self.assertEqual(run_cli(td, "wait", "--id", lid_agy, "--ack", "--timeout", "1", "--json").returncode, 2)
+
+            agy_stop = json.dumps({
+                "conversationId": agy_sid,
+                "turnId": "a-1",
+                "hookEventName": "Stop",
+                "transcriptPath": str(agy_log),
+            })
+            self.assertEqual(run_cli(td, "hook", stdin_data=agy_stop, extra_env={"CMUX_TUI_TERMINAL_ID": "term_cmux_1"}).returncode, 0)
+            r_wait_ag = run_cli(td, "wait", "--id", lid_agy, "--ack", "--timeout", "2", "--json")
+            self.assertEqual(r_wait_ag.returncode, 0, r_wait_ag.stdout + r_wait_ag.stderr)
+            self.assertIn("cmux-agy", json.loads(r_wait_ag.stdout)["text"])
+            self.assertEqual(run_cli(td, "hook", stdin_data=agy_stop, extra_env={"CMUX_TUI_TERMINAL_ID": "term_cmux_1"}).returncode, 0)
+            self.assertEqual(run_cli(td, "wait", "--id", lid_agy, "--ack", "--timeout", "1", "--json").returncode, 2)
+            self.assertEqual(run_cli(td, "stop", "--id", lid_agy).returncode, 0)
+
+    def test_11_cmux_tab_and_exact_uuid_coexistence_and_isolation(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            now = time.time()
+            codex_sid = "11111111-aaaa-bbbb-cccc-000000000001"
+            claude_sid = "22222222-aaaa-bbbb-cccc-000000000002"
+            agy_sid = "33333333-aaaa-bbbb-cccc-000000000003"
+            other_sid = "99999999-aaaa-bbbb-cccc-000000000099"
+
+            def build_topo():
+                snap = {
+                    "agents": [
+                        {"terminal_id": "term_a", "updated_at_ms": 100000,
+                         "extra": {"agent": "codex", "agent_session_id": codex_sid}},
+                        {"terminal_id": "term_c", "updated_at_ms": 100000,
+                         "extra": {"agent": "claude", "agent_session_id": claude_sid}},
+                        {"terminal_id": "term_b", "updated_at_ms": 100000,
+                         "extra": {"agent": "antigravity", "agent_session_id": agy_sid}},
+                    ],
+                    "workspaces": [{"id": "ws_1", "name": "work"}],
+                    "screens": [{"id": "scr_1", "workspace_id": "ws_1"}],
+                    "panes": [{"id": "pane_1", "screen_id": "scr_1"}],
+                    "tabs": [
+                        {"id": "tab_sup", "pane_id": "pane_1", "name": "sup", "content_id": "term_sup"},
+                        {"id": "tab_a", "pane_id": "pane_1", "name": "worker-codex", "content_id": "term_a"},
+                        {"id": "tab_c", "pane_id": "pane_1", "name": "worker-claude", "content_id": "term_c"},
+                        {"id": "tab_b", "pane_id": "pane_1", "name": "worker-agy", "content_id": "term_b"},
+                    ],
+                    "terminals": [
+                        {"id": "term_sup", "tab_id": "tab_sup", "lifecycle": "running", "cwd": "/tmp/p",
+                         "extra": {"agent": "claude"}},
+                        {"id": "term_a", "tab_id": "tab_a", "lifecycle": "running", "cwd": "/tmp/p",
+                         "extra": {"agent": "codex", "agent_session_id": codex_sid}},
+                        {"id": "term_c", "tab_id": "tab_c", "lifecycle": "running", "cwd": "/tmp/p",
+                         "extra": {"agent": "claude", "agent_session_id": claude_sid}},
+                        {"id": "term_b", "tab_id": "tab_b", "lifecycle": "running", "cwd": "/tmp/p",
+                         "extra": {"agent": "antigravity", "agent_session_id": agy_sid}},
+                    ],
+                }
+                return mod.Topology(snap)
+
+            def wargs(terminal, harness, sid, turn, **kw):
+                base = dict(
+                    terminal=terminal, hook_harness=harness, hook_session=sid, hook_turn=turn,
+                    agent_session=None, agy_session=None, claude_session=None, codex_session=None,
+                    tmux_pane=None, tmux_server="", session_name="", cwd="", exact_session_only=False,
+                )
+                base.update(kw)
+                return mod.argparse.Namespace(**base)
+
+            cases = [
+                ("codex", "term_a", "tab_a", "codex_session", codex_sid, "t-1"),
+                ("claude", "term_c", "tab_c", "claude_session", claude_sid, "p-1"),
+                ("antigravity", "term_b", "tab_b", "agy_session", agy_sid, "a-1"),
+            ]
+            for harness, term, tab_id, ext_kind, sid, turn_id in cases:
+                with self.subTest(harness=harness):
+                    topo = build_topo()
+                    l_tab = self._make_lease(now, lease_id="L_tab_" + harness, kind="tab", scope_id=tab_id, name=harness + "-tab")
+                    l_ext = self._make_lease(now, lease_id="L_ext_" + harness, backend="inbox", kind=ext_kind, scope_id=sid, name=harness + "-ext")
+                    with mod.registry(write=True) as reg:
+                        reg["leases"] = [l_tab, l_ext]
+
+                    with mock.patch.object(mod, "snapshot", return_value=topo), \
+                         mock.patch.object(mod, "flush_supervisor_batches", return_value=[]):
+                        # Matching hook wakes BOTH tab lease and exact UUID inbox lease once each
+                        mod.cmd_worker(wargs(term, harness, sid, turn_id))
+                        by_id = {x["id"]: x for x in mod.read_registry()["leases"]}
+                        self.assertEqual(len(by_id["L_tab_" + harness]["queue"]), 1)
+                        self.assertEqual(len(by_id["L_ext_" + harness]["queue"]), 1)
+
+                        # Same (session, turn) duplicate is suppressed for BOTH leases
+                        mod.cmd_worker(wargs(term, harness, sid, turn_id))
+                        by_id = {x["id"]: x for x in mod.read_registry()["leases"]}
+                        self.assertEqual(len(by_id["L_tab_" + harness]["queue"]), 1)
+                        self.assertEqual(len(by_id["L_ext_" + harness]["queue"]), 1)
+
+                        # Cross-session different UUID hook must NOT wake either lease
+                        mod.cmd_worker(wargs(term, harness, other_sid, "t-other"))
+                        by_id = {x["id"]: x for x in mod.read_registry()["leases"]}
+                        self.assertEqual(len(by_id["L_tab_" + harness]["queue"]), 1)
+                        self.assertEqual(len(by_id["L_ext_" + harness]["queue"]), 1)
+
+            # Subtask isolation: AGENT_WATCHDOG_SUBTASK=1 strips CMUX_TUI_TERMINAL_ID and only exact UUID lease wakes
+            topo = build_topo()
+            l_tab = self._make_lease(now, lease_id="L_tab_sub", kind="tab", scope_id="tab_a", name="codex-tab")
+            l_ext = self._make_lease(now, lease_id="L_ext_sub", backend="inbox", kind="codex_session", scope_id=codex_sid, name="codex-ext")
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [l_tab, l_ext]
+            with mock.patch.object(mod, "snapshot", return_value=topo), \
+                 mock.patch.object(mod, "flush_supervisor_batches", return_value=[]):
+                mod.cmd_worker(wargs(None, "", "", "t-sub", codex_session=codex_sid, exact_session_only=True))
+                by_id = {x["id"]: x for x in mod.read_registry()["leases"]}
+                self.assertEqual(len(by_id["L_tab_sub"]["queue"]), 0)
+                self.assertEqual(len(by_id["L_ext_sub"]["queue"]), 1)
+
+            # Reused AGY terminal coexistence: live status-bar session wakes BOTH tab lease and exact UUID inbox lease,
+            # while stale registered old_sid wakes NEITHER.
+            old_sid = agy_sid
+            new_sid = "44444444-aaaa-bbbb-cccc-000000000004"
+            topo_agy = build_topo()
+            topo_agy.terms["term_b"]["extra"] = {
+                "agent": "antigravity",
+                "activity": {"since_ms": 200000},
+                "program_status": [{"app": "antigravity", "state": "done", "updated_at_ms": 205000}],
+            }
+            full_bar = "\n".join([
+                "Done.",
+                "model │ ctx ██░░ 25%",
+                "cwd ~/demo │ branch main │ id %s" % new_sid,
+            ])
+            l_tab_agy = self._make_lease(now, lease_id="L_tab_reused", kind="tab", scope_id="tab_b", name="agy-tab")
+            l_ext_agy = self._make_lease(now, lease_id="L_ext_reused", backend="inbox", kind="agy_session", scope_id=new_sid, name="agy-ext")
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [l_tab_agy, l_ext_agy]
+            with mock.patch.object(mod, "snapshot", return_value=topo_agy), \
+                 mock.patch.object(mod, "cmux", return_value=(0, json.dumps({"text": full_bar}), "")), \
+                 mock.patch.object(mod, "flush_supervisor_batches", return_value=[]):
+                # Stale old_sid wakes neither
+                mod.cmd_worker(wargs("term_b", "antigravity", old_sid, "a-old"))
+                by_id = {x["id"]: x for x in mod.read_registry()["leases"]}
+                self.assertEqual(len(by_id["L_tab_reused"]["queue"]), 0)
+                self.assertEqual(len(by_id["L_ext_reused"]["queue"]), 0)
+
+                # Live new_sid wakes BOTH tab lease and exact UUID inbox lease
+                mod.cmd_worker(wargs("term_b", "antigravity", new_sid, "a-new"))
+                by_id = {x["id"]: x for x in mod.read_registry()["leases"]}
+                self.assertEqual(len(by_id["L_tab_reused"]["queue"]), 1)
+                self.assertEqual(len(by_id["L_ext_reused"]["queue"]), 1)
+
+            # Supervisor turn-end flush delivers queued items without self-wakeup
+            flushed = []
+            l_sup = self._make_lease(now, lease_id="L_sup_flush", kind="tab", scope_id="tab_a", name="codex-tab")
+            l_sup["queue"] = [{"terminal": "term_a", "name": "codex-tab", "at": now, "count": 1, "kind": "turn_end"}]
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [l_sup]
+            with mock.patch.object(mod, "snapshot", return_value=build_topo()), \
+                 mock.patch.object(mod, "flush_supervisor_batches", side_effect=lambda b, *a, **kw: (flushed.append((b, kw)), [])[1]):
+                mod.cmd_worker(wargs("term_sup", "claude", other_sid, "sup-1"))
+            self.assertEqual(len(flushed), 1)
+            self.assertIn("term_sup", flushed[0][0])
+            self.assertEqual(flushed[0][1].get("wait_term"), "term_sup")
+            self.assertEqual(len(mod.read_registry()["leases"][0]["queue"]), 1)
+
+            # Hook boundary under Codex primary terminal: missing-event Claude & non-is_agy payloads
+            # MUST preserve --hook-harness/--hook-session and add --no-external-exact so cmd_worker
+            # rejects both the Codex tab lease (via mismatch_reason) and exact external UUID leases.
+            l_tab_guard = self._make_lease(now, lease_id="L_tab_guard", kind="tab", scope_id="tab_a", name="codex-tab")
+            l_ext_cl = self._make_lease(now, lease_id="L_ext_cl", backend="inbox", kind="claude_session", scope_id=claude_sid, name="claude-ext")
+            l_ext_ag = self._make_lease(now, lease_id="L_ext_ag", backend="inbox", kind="agy_session", scope_id=agy_sid, name="agy-ext")
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [l_tab_guard, l_ext_cl, l_ext_ag]
+
+            guard_cases = [
+                (
+                    "claude-missing-event",
+                    {"session_id": claude_sid, "transcript_path": "/tmp/.claude/projects/p/%s.jsonl" % claude_sid},
+                    "claude", claude_sid,
+                ),
+                (
+                    "agy-non-is-agy",
+                    {"conversation_id": agy_sid, "hook_event_name": "stop"},
+                    "antigravity", agy_sid,
+                ),
+            ]
+            for label, payload, exp_harness, exp_sid in guard_cases:
+                with self.subTest(guard=label):
+                    spawned = []
+                    with mock.patch.dict(os.environ, {"CMUX_TUI_TERMINAL_ID": "term_a"}), \
+                         mock.patch.object(mod, "read_stdin", return_value=json.dumps(payload).encode()), \
+                         mock.patch.object(mod, "hook_spawn", side_effect=spawned.append):
+                        mod.hook()
+                    self.assertEqual(len(spawned), 1)
+                    argv = spawned[0]
+                    self.assertIn("--hook-harness", argv)
+                    self.assertEqual(argv[argv.index("--hook-harness") + 1], exp_harness)
+                    self.assertIn("--hook-session", argv)
+                    self.assertEqual(argv[argv.index("--hook-session") + 1], exp_sid)
+                    self.assertIn("--no-external-exact", argv)
+
+                    with mock.patch.object(mod, "snapshot", return_value=build_topo()), \
+                         mock.patch.object(mod, "flush_supervisor_batches", return_value=[]):
+                        mod.cmd_worker(wargs(
+                            "term_a", exp_harness, exp_sid, "t-guard", no_external_exact=True,
+                        ))
+                    by_id = {x["id"]: x for x in mod.read_registry()["leases"]}
+                    self.assertEqual(len(by_id["L_tab_guard"]["queue"]), 0)
+                    self.assertEqual(len(by_id["L_ext_cl"]["queue"]), 0)
+                    self.assertEqual(len(by_id["L_ext_ag"]["queue"]), 0)
+
 
 class TestPublicPrivacyHygiene(unittest.TestCase):
     def test_no_machine_paths_or_secret_tokens(self):

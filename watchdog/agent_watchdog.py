@@ -356,8 +356,11 @@ def hook():
         tmux_pane = ""
         agent_session = None
 
+    is_agy = info["is_agy"] or (not subtask_reason and bool(env_conv) and env_conv == info["session_id"])
     args = None
     if term:
+        if info["harness"] == "claude" and info["event"] and info["event"] != "Stop":
+            return
         args = ["--terminal", term]
         if info["harness"]:
             args += ["--hook-harness", info["harness"]]
@@ -367,6 +370,13 @@ def hook():
             args += ["--hook-turn", info["turn_id"]]
         if info["cwd"]:
             args += ["--cwd", info["cwd"]]
+        ext_eligible = (
+            (info["harness"] == "codex" and bool(info["codex_raw_session"]) and is_uuid(info["session_id"]))
+            or (info["harness"] == "claude" and is_uuid(info["session_id"]) and info["event"] == "Stop")
+            or (info["harness"] == "antigravity" and is_uuid(info["session_id"]) and is_agy)
+        )
+        if not ext_eligible:
+            args += ["--no-external-exact"]
     elif agent_session:
         env_harness = normalize_harness(os.environ.get("CMUX_AGENT_HARNESS") or "")
         hook_harness = info["harness"]
@@ -419,7 +429,6 @@ def hook():
             if info["turn_id"]:
                 args += ["--hook-turn", info["turn_id"]]
         elif info["harness"] == "antigravity" and is_uuid(info["session_id"]):
-            is_agy = info["is_agy"] or (not subtask_reason and bool(env_conv) and env_conv == info["session_id"])
             if not is_agy:
                 return
             args = ["--agy-session", info["session_id"]]
@@ -3257,8 +3266,10 @@ def cmd_worker(args):
     hook_harness = normalize_harness(getattr(args, "hook_harness", "") or "")
     hook_session = (getattr(args, "hook_session", "") or "").strip().lower()
     hook_turn = (getattr(args, "hook_turn", "") or "").strip()
+    no_external_exact = bool(getattr(args, "no_external_exact", False))
 
     if args.terminal:
+        ext_me, ext_how = (None, "") if no_external_exact else exact_external_target(initial, hook_harness, hook_session)
         if cmux_topo is not None:
             term = args.terminal
             term_harnesses, term_sids = cmux_topo.terminal_identity(term)
@@ -3277,19 +3288,25 @@ def cmd_worker(args):
                 mismatch_reason = "live AGY session is %s, ignoring stale session %s hook" % (
                     live_sid[:8], hook_session[:8])
             if mismatch_reason:
-                ext_me, ext_how = exact_external_target(initial, hook_harness, hook_session)
-                if ext_me:
-                    candidates.append((None, None, ext_me, ext_how, cmux_topo or tmux_topo))
-                elif live_sid and live_sid == hook_session:
+                matched = False
+                if live_sid and live_sid == hook_session:
                     me = cmux_topo.info(term)
                     if me:
                         candidates.append(("cmux", term, me, "AGY status bar session id", cmux_topo))
-                else:
+                        matched = True
+                if ext_me:
+                    candidates.append((None, None, ext_me, ext_how, cmux_topo or tmux_topo))
+                    matched = True
+                if not matched:
                     log("terminal %s: %s" % (term[:12], mismatch_reason))
             else:
                 me = cmux_topo.info(term)
                 if me:
                     candidates.append(("cmux", term, me, "env", cmux_topo))
+                if ext_me:
+                    candidates.append((None, None, ext_me, ext_how, cmux_topo or tmux_topo))
+        elif ext_me:
+            candidates.append((None, None, ext_me, ext_how, tmux_topo))
     if tmux_pane:
         if tmux_topo is not None:
             if not tmux_srv or not tmux_topo.server_id or tmux_topo.server_id == tmux_srv:
@@ -4469,6 +4486,7 @@ def main():
     worker.add_argument("--hook-session")
     worker.add_argument("--hook-turn")
     worker.add_argument("--exact-session-only", action="store_true")
+    worker.add_argument("--no-external-exact", action="store_true")
     worker.add_argument("--agent-session")
     worker.add_argument("--agy-session")
     worker.add_argument("--claude-session")
