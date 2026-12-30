@@ -979,6 +979,8 @@ def valid_lease(item):
             return False
     if "reply_delivered_count" in item and (not is_int(item["reply_delivered_count"]) or item["reply_delivered_count"] < 0):
         return False
+    if "reply_submitted_count" in item and (not is_int(item["reply_submitted_count"]) or item["reply_submitted_count"] < 0):
+        return False
     if "reply_fault_backoff_until" in item and not is_num(item["reply_fault_backoff_until"]):
         return False
     if "targets" in item:
@@ -4223,11 +4225,13 @@ def cmd_cmux_reply(args):
                         lease["last_cmux_reply"] = rec
                         # Separate transport faults from business counting: a transport fault
                         # backs off this lease's replies without consuming the delivered budget;
-                        # a clean submit is the only path that increments reply_delivered_count.
+                        # a clean submit only proves transport acceptance, so it increments
+                        # reply_submitted_count (submitted semantics) — never reply_delivered_count,
+                        # which is reserved for transcript-verified delivery.
                         lease.setdefault("reply_faults", {})
                         if send_state == "submitted":
                             lease["reply_faults"].pop("transport", None)
-                            lease["reply_delivered_count"] = lease.get("reply_delivered_count", 0) + 1
+                            lease["reply_submitted_count"] = lease.get("reply_submitted_count", 0) + 1
                             lease.pop("reply_fault_backoff_until", None)
                         else:
                             faults = lease["reply_faults"]

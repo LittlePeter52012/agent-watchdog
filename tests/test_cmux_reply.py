@@ -275,6 +275,64 @@ class TestCmuxReply(unittest.TestCase):
         self.assertFalse((self.home / "unexpected").exists())
         self.assertFalse((self.home / "locked").exists())
 
+    def sent_payloads(self):
+        return [json.loads(line) for line in (self.home / "sent").read_text().splitlines()]
+
+    def registry_lease(self, lid):
+        reg = json.loads((self.home / ".local/state/agent-watchdog/leases.json").read_text())
+        return next(x for x in reg["leases"] if x["id"] == lid)
+
+    def test_submitted_is_transport_only_never_delivered(self):
+        """假事件回归：cmux 回执 sent=true 只证明传输被接受，只累加
+        reply_submitted_count；reply_delivered_count 保留给 transcript 核实送达，
+        任何次数的 submitted 都不得把它顶起来。"""
+        lid = self.lease("--allow-reply")
+        # 三轮不同 turn 的成功提交（伪造 sent=true 回执路径）
+        for seq in ("13", "14", "15"):
+            self.status.update(updated_seq=seq,
+                               updated_at_ms=str(int(self.status["updated_at_ms"]) + 500))
+            self.extra["last_input"]["at_ms"] = str(int(self.status["updated_at_ms"]) - 100)
+            self.save()
+            res = self.reply(lid, self.token(lid))
+            self.assertEqual(res.returncode, 0, res.stderr)
+        lease = self.registry_lease(lid)
+        self.assertEqual(lease["reply_submitted_count"], 3)
+        self.assertNotIn("reply_delivered_count", lease)
+        # 人工输出里 submitted 计数如实呈现，且不冒充 delivered
+        listed = json.loads(self.cli("list", "--json").stdout)[0]
+        self.assertEqual(listed["reply_submitted_count"], 3)
+        self.assertNotIn("reply_delivered_count", listed)
+        text = self.cli("list").stdout
+        self.assertIn("submitted", text)
+        self.assertNotIn("delivered 3", text)
+
+    def test_ambiguous_receipt_counts_fault_not_submitted(self):
+        """回执不明（sent 缺失/终端不符/超时）计入 reply_faults.ambiguous 并退避，
+        不计 reply_submitted_count，也不产生第二次真实投递。"""
+        lid = self.lease("--allow-reply")
+        token = self.token(lid)
+        self.scene["receipt"] = SUP  # 终端不符 → ambiguous
+        self.save()
+        bad = self.reply(lid, token)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("ambiguous", bad.stderr)
+        lease = self.registry_lease(lid)
+        self.assertNotIn("reply_submitted_count", lease)
+        self.assertEqual(lease["reply_faults"]["transport"], 1)
+        self.assertGreater(lease["reply_fault_backoff_until"], 0)
+        # 同一轮 marker 下 ambiguous 记录挡住 check（防重发设计）；推进一轮后
+        # 新 marker 的 check 放行但 send 被退避拒绝，且不产生第二次投递。
+        self.status.update(updated_seq="14",
+                           updated_at_ms=str(int(self.status["updated_at_ms"]) + 500))
+        self.extra["last_input"]["at_ms"] = str(int(self.status["updated_at_ms"]) - 100)
+        self.save()
+        check = self.reply(lid)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        denied = self.reply(lid, json.loads(check.stdout)["turn"])
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("backoff", denied.stderr)
+        self.assertEqual(len((self.home / "sent").read_text().splitlines()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
