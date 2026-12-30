@@ -1618,7 +1618,9 @@ class TestMultiTerminalBackends(unittest.TestCase):
                     "transcript_path": "/tmp/.claude/projects/p/%s.jsonl" % sid,
                     "hook_event_name": "Stop",
                 }).encode()
-                with mock.patch.object(mod, "read_stdin", return_value=payload), \
+                # This hook runs inside the test process. Model the pane's agent, not the test launcher.
+                with mock.patch.object(mod, "_walk_ancestry", return_value=["claude --session-id " + sid]), \
+                        mock.patch.object(mod, "read_stdin", return_value=payload), \
                         mock.patch.object(mod, "hook_spawn", side_effect=spawned.append):
                     mod.hook()
                 self.assertEqual(len(spawned), 1)
@@ -2116,6 +2118,20 @@ class TestReliabilityAndSubtaskHardening(unittest.TestCase):
                     self._make_lease(now, lease_id="L_codex", kind="codex_session", scope_id=sid, backend="inbox"),
                 ]
             spawned = []
+            for event_sid, ancestry, expected in (
+                (sid_a, chain, 1), (sid_b, chain, 0), (sid_a, ["claude", "zsh"] + chain, 0),
+            ):
+                payload = {"hook_event_name": "Stop", "session_id": event_sid,
+                           "transcript_path": "/tmp/.claude/projects/p/%s.jsonl" % event_sid}
+                with mock.patch.dict(os.environ, {"CMUX_TUI_TERMINAL_ID": "term_a"}), \
+                     mock.patch.object(mod, "_walk_ancestry", return_value=ancestry), \
+                     mock.patch.object(mod, "read_stdin", return_value=json.dumps(payload).encode()), \
+                     mock.patch.object(mod, "hook_spawn") as worker:
+                    mod.hook()
+                    self.assertEqual(worker.call_count, expected)
+                    if expected:
+                        self.assertEqual(worker.call_args.args[0][:2], ["--terminal", "term_a"])
+
             with mock.patch.dict(os.environ, {"CMUX_TUI_TERMINAL_ID": "term_a", "AGENT_WATCHDOG_SUBTASK": "1"}), \
                  mock.patch.object(mod, "hook_spawn", side_effect=spawned.append):
                 # Unleased subtask codex exec must NOT inherit term_a
@@ -2805,7 +2821,9 @@ class TestReliabilityAndSubtaskHardening(unittest.TestCase):
             for label, payload, exp_harness, exp_sid in guard_cases:
                 with self.subTest(guard=label):
                     spawned = []
+                    agent = "claude" if exp_harness == "claude" else "agy"
                     with mock.patch.dict(os.environ, {"CMUX_TUI_TERMINAL_ID": "term_a"}), \
+                         mock.patch.object(mod, "_walk_ancestry", return_value=[agent]), \
                          mock.patch.object(mod, "read_stdin", return_value=json.dumps(payload).encode()), \
                          mock.patch.object(mod, "hook_spawn", side_effect=spawned.append):
                         mod.hook()
