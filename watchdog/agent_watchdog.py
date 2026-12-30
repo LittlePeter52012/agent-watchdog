@@ -209,11 +209,50 @@ def _agent_cmd_info(argv):
     return None
 
 
-def classify_call_chain(commands):
+def _claude_session_arg(argv):
+    """Read one explicit session ID before --. Distinguish absent from invalid."""
+    sid = ""
+    for i, arg in enumerate(argv[1:], 1):
+        if arg == "--":
+            break
+        if arg == "--session-id":
+            value = argv[i + 1] if i + 1 < len(argv) else ""
+        elif arg.startswith("--session-id="):
+            value = arg.split("=", 1)[1]
+        else:
+            continue
+        if sid or not is_uuid(value):
+            return None
+        sid = value.lower()
+    return sid
+
+
+def _claude_daemon_chain(agents, hook_session):
+    """Only collapse adjacent REPL, PTY host, daemon and optional launcher, child first."""
+    if len(agents) not in (3, 4):
+        return False
+    for i, (name, non_interactive, depth, _) in enumerate(agents):
+        if name != "claude" or non_interactive or depth != agents[0][2] + i:
+            return False
+    leaf, host, daemon, *launcher = [a[3] for a in agents]
+    if host[1:2] != ["--bg-pty-host"] or "--" not in host or daemon[1:3] != ["daemon", "run"]:
+        return False
+    sid = _claude_session_arg(leaf)
+    if not sid or (hook_session and hook_session != sid):
+        return False
+    if any(_claude_session_arg(a) != "" for a in (host, daemon, *launcher)):
+        return False
+    payload = host[host.index("--") + 1:]
+    if len(payload) == 1:
+        return payload[0].lower() == sid
+    return (_agent_cmd_info(payload) == ("claude", False)
+            and _claude_session_arg(payload) == sid)
+
+
+def classify_call_chain(commands, hook_session=""):
     """Classify whether the process ancestry belongs to a non-interactive or nested CLI subtask."""
     agents = []
-    has_daemon_host = False
-    for cmd in commands or ():
+    for depth, cmd in enumerate(commands or ()):
         argv = _split_cmd(cmd)
         if not argv:
             continue
@@ -222,23 +261,12 @@ def classify_call_chain(commands):
             continue
         if "agent_watchdog.py hook" in str(cmd) and os.path.basename(argv[0]).lower() in ("sh", "bash", "zsh", "dash"):
             continue
-        # claude daemon run / --bg-pty-host is the host process of the same session,
-        # not a nested agent; real chain: versioned path --session-id →
-        # claude --bg-pty-host … -- UUID → claude daemon run → claude. One session.
-        cmd_str = str(cmd)
-        if ("claude daemon" in cmd_str or "--bg-pty-host" in cmd_str
-                or "bg-pty-host" in cmd_str):
-            has_daemon_host = True
         info = _agent_cmd_info(argv)
         if info is not None:
-            agents.append(info)
+            agents.append((*info, depth, unwrapped))
     if agents and agents[0][1]:
         return "non-interactive:%s" % agents[0][0]
-    if len(agents) >= 2:
-        # Daemon-managed chain: all agents are claude and the chain contains a
-        # daemon/bg-pty-host host — same session host+frontend, not nested agents.
-        if has_daemon_host and all(a[0] == "claude" for a in agents):
-            return ""
+    if len(agents) >= 2 and not _claude_daemon_chain(agents, hook_session):
         return "nested-agent"
     return ""
 
@@ -274,10 +302,10 @@ def _walk_ancestry(start_pid=None, max_depth=16):
     return commands
 
 
-def detect_subtask_call_chain():
+def detect_subtask_call_chain(hook_session=""):
     if os.environ.get("AGENT_WATCHDOG_SUBTASK") == "1":
         return "subtask-env"
-    return classify_call_chain(_walk_ancestry())
+    return classify_call_chain(_walk_ancestry(), hook_session)
 
 
 def parse_hook_payload(data):
@@ -371,7 +399,7 @@ def hook():
     env_conv = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip().lower()
     subtask_reason = ""
     if term or tmux_pane or agent_session or env_conv:
-        subtask_reason = detect_subtask_call_chain()
+        subtask_reason = detect_subtask_call_chain(info["session_id"])
     if subtask_reason:
         # Subtasks (non-interactive -p/exec, nested CLIs, or AGENT_WATCHDOG_SUBTASK=1)
         # must never impersonate a parent terminal/pane/conversation via inherited env vars;

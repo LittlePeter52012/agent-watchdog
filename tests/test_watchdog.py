@@ -2074,6 +2074,38 @@ class TestReliabilityAndSubtaskHardening(unittest.TestCase):
                 "/Users/x/.local/bin/claude",
             ]), "nested-agent", "daemon 链混入 codex 应判为 nested-agent")
 
+            sid_a = "11111111-1111-4111-8111-111111111111"
+            sid_b = "22222222-2222-4222-8222-222222222222"
+            leaf = "/opt/demo/.local/share/claude/versions/2.1.358 --session-id " + sid_a
+            host = "claude --bg-pty-host demo.sock 1 2 -- " + leaf
+            daemon = "claude daemon run --origin cli"
+            chain = [leaf, host, daemon]
+            for main in (chain, chain + ["claude --settings config.json"],
+                         [cmd.replace("--session-id ", "--session-id=") for cmd in chain]):
+                self.assertEqual(mod.classify_call_chain(main), "", str(main))
+            self.assertEqual(mod.classify_call_chain(chain, sid_b), "nested-agent", "Stop UUID")
+            for nested in (
+                ["claude --session-id " + sid_b, "zsh"] + chain,
+                ["claude", "zsh"] + chain,
+                ["claude --session-id " + sid_a] + chain,
+                [leaf.replace(sid_a, sid_b), host, daemon],
+                [leaf, host.replace(sid_a, sid_b), daemon],
+                ["claude", 'sh -c "echo bg-pty-host"', "claude"],
+                ["claude", "claude daemon status"],
+                [leaf, "claude --bg-pty-host -- echo --session-id " + sid_a, daemon],
+                [leaf, "claude --bg-pty-host -- claude", daemon],
+                [leaf, host, "claude daemon status"],
+                [leaf, host, daemon, "zsh", "claude"],
+                [leaf, host, daemon, "claude --session-id " + sid_b],
+                [leaf, host, daemon, "claude -p task"],
+                [leaf, host, daemon, "agy"],
+                [leaf + " --session-id " + sid_b, host, daemon],
+                [leaf, host, "zsh", daemon],
+            ):
+                self.assertEqual(mod.classify_call_chain(nested), "nested-agent", str(nested))
+            self.assertEqual(mod.classify_call_chain([leaf + " -p task", host, daemon]),
+                   "non-interactive:claude", "claude -p")
+
             # Generic env override AGENT_WATCHDOG_SUBTASK=1 strips inherited CMUX_TUI_TERMINAL_ID
             sid = "11112222-3333-4444-5555-666677778888"
             other_sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
