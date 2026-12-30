@@ -212,6 +212,7 @@ def _agent_cmd_info(argv):
 def classify_call_chain(commands):
     """Classify whether the process ancestry belongs to a non-interactive or nested CLI subtask."""
     agents = []
+    has_daemon_host = False
     for cmd in commands or ():
         argv = _split_cmd(cmd)
         if not argv:
@@ -221,12 +222,23 @@ def classify_call_chain(commands):
             continue
         if "agent_watchdog.py hook" in str(cmd) and os.path.basename(argv[0]).lower() in ("sh", "bash", "zsh", "dash"):
             continue
+        # claude daemon run / --bg-pty-host is the host process of the same session,
+        # not a nested agent; real chain: versioned path --session-id →
+        # claude --bg-pty-host … -- UUID → claude daemon run → claude. One session.
+        cmd_str = str(cmd)
+        if ("claude daemon" in cmd_str or "--bg-pty-host" in cmd_str
+                or "bg-pty-host" in cmd_str):
+            has_daemon_host = True
         info = _agent_cmd_info(argv)
         if info is not None:
             agents.append(info)
     if agents and agents[0][1]:
         return "non-interactive:%s" % agents[0][0]
     if len(agents) >= 2:
+        # Daemon-managed chain: all agents are claude and the chain contains a
+        # daemon/bg-pty-host host — same session host+frontend, not nested agents.
+        if has_daemon_host and all(a[0] == "claude" for a in agents):
+            return ""
         return "nested-agent"
     return ""
 

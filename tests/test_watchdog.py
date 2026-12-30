@@ -2058,6 +2058,21 @@ class TestReliabilityAndSubtaskHardening(unittest.TestCase):
                 "claude",
             ]), "")
             self.assertEqual(mod.classify_call_chain(["agy remote-control", "agy"]), "")
+            # claude daemon 托管链：版本路径 --session-id → claude --bg-pty-host … -- UUID →
+            # claude daemon run → 启动 claude，同属一个会话，不应判为 nested-agent
+            self.assertEqual(mod.classify_call_chain([
+                "/Users/x/.local/share/claude/versions/2.1.358 --session-id 11112222-3333-4444-5555-666677778888",
+                "/Users/x/.local/bin/claude --bg-pty-host -- 11112222-3333-4444-5555-666677778888",
+                "/Users/x/.local/bin/claude daemon run",
+                "/Users/x/.local/bin/claude",
+            ]), "", "claude daemon 托管链不应判为 nested-agent")
+            # daemon 链混入 codex 仍判嵌套
+            self.assertEqual(mod.classify_call_chain([
+                "/Users/x/.local/share/claude/versions/2.1.358 --session-id 11112222-3333-4444-5555-666677778888",
+                "/Users/x/.local/bin/claude --bg-pty-host -- 11112222-3333-4444-5555-666677778888",
+                "/opt/homebrew/bin/codex -m gpt-6.3-astra",
+                "/Users/x/.local/bin/claude",
+            ]), "nested-agent", "daemon 链混入 codex 应判为 nested-agent")
 
             # Generic env override AGENT_WATCHDOG_SUBTASK=1 strips inherited CMUX_TUI_TERMINAL_ID
             sid = "11112222-3333-4444-5555-666677778888"
