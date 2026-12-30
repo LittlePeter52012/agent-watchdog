@@ -4218,8 +4218,9 @@ def cmd_cmux_reply(args):
             "marker": ctx["marker"],
             "turn": ctx["turn"],
         }
-        if lease_obj and lease_obj.get("reply_fault_backoff_until", 0) > time.time():
-            check_out["fault_backoff_seconds"] = int(lease_obj["reply_fault_backoff_until"] - time.time())
+        checked_at = time.time()
+        if lease_obj and lease_obj.get("reply_fault_backoff_until", 0) > checked_at:
+            check_out["fault_backoff_seconds"] = math.ceil(lease_obj["reply_fault_backoff_until"] - checked_at)
         print(json.dumps(check_out, ensure_ascii=False))
         return
 
@@ -4257,7 +4258,7 @@ def cmd_cmux_reply(args):
                     or is_cmux_supervisor(reg, topo, target_term, ctx["tab_id"], target_sid)):
                 sys.exit("lease, scope or binding changed, send cancelled")
             if lease.get("reply_fault_backoff_until", 0) > now:
-                remain = int(lease["reply_fault_backoff_until"] - now)
+                remain = math.ceil(lease["reply_fault_backoff_until"] - now)
                 sys.exit("transport-fault backoff active, ~%ds remaining; read-only checks only, do not resend blindly" % remain)
             history = reg.setdefault("cmux_replies", {})
             prev = history.get(target_sid)
@@ -4321,7 +4322,7 @@ def cmd_cmux_reply(args):
                             faults["transport"] = faults.get("transport", 0) + 1
                             # Exponential backoff on consecutive transport faults (base 30s, cap 10min).
                             backoff = min(600.0, 30.0 * (2 ** min(faults["transport"] - 1, 5)))
-                            lease["reply_fault_backoff_until"] = now + backoff
+                            lease["reply_fault_backoff_until"] = time.time() + backoff
 
         log("cmux-reply %s -> %s state=%s turn=%s" % (rid, target_term[:12], send_state, req_turn))
         if send_state != "submitted":
@@ -5369,6 +5370,329 @@ def cmd_adapters(args):
             "installed" if r["installed"] else "not-set", r["event"]))
 
 
+# ---------- Read-only review snapshots (no lease/receipt transitions) ----------
+
+_REVIEW_TAIL = 256 * 1024
+_REVIEW_PAGE = 1024 * 1024
+
+
+def _review_text(text, limit=160):
+    if not isinstance(text, str):
+        return ""
+    text = " ".join(text.split())
+    text = "".join(c for c in text if c.isprintable())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _review_target(lease, target):
+    scope = lease["scope"]
+    targets = lease.get("targets") or {}
+    kind = scope["kind"]
+    if kind in ("codex_session", "claude_session", "agy_session"):
+        kind = kind.split("_")[0]
+        sid = scope["id"]
+        key = kind + ":" + sid
+        if target and target != key:
+            raise ValueError("target does not belong to this lease")
+    else:
+        if target and target not in targets:
+            raise ValueError("unknown target in this lease")
+        if len(targets) > 1 and not target:
+            raise ValueError("select --target from " + ", ".join(sorted(targets)[:12]))
+        key = target or next(iter(targets), "")
+        kind, sid = "", ""
+    st = targets.get(key, {})
+    raw = st.get("last_hook_turn", "")
+    prefix, sep, turn = raw.partition(":")
+    if sep and is_uuid(prefix):
+        if sid and sid != prefix.lower():
+            raise ValueError("conflicting hook session")
+        sid = prefix.lower()
+    else:
+        turn = raw
+    if not sid and key.startswith("conv:") and is_uuid(key[5:]):
+        sid = key[5:].lower()
+    return key, kind, sid, turn, st.get("last_status")
+
+
+def _review_source(kind, sid):
+    if not is_uuid(sid):
+        return None
+    # Resolve only the exact session in the local stores. Never open a transcript
+    # named by a checkpoint, or guess the active session by cwd or screen text.
+    matches = []
+    if kind in ("", "codex"):
+        root = CODEX_HOOKS.parent / "sessions"
+        matches.extend(("codex", p) for p in root.glob("*/*/*/rollout-*-" + sid + ".jsonl"))
+    if kind in ("", "claude"):
+        matches.extend(("claude", p) for p in CLAUDE_PROJECTS_DIR.glob("*/" + sid + ".jsonl"))
+    if kind in ("", "agy"):
+        for base in AGY_DATA_DIRS:
+            folder = base / "brain" / sid / ".system_generated/logs"
+            for name in ("transcript_full.jsonl", "transcript.jsonl"):
+                if (folder / name).is_file():
+                    matches.append(("agy", folder / name))
+                    break
+    if len(matches) > 1:
+        raise ValueError("ambiguous transcript for session")
+    return matches[0] if matches else None
+
+
+def _review_message(kind, row, sid):
+    """Only explicit assistant text, without thoughts, tools or tool results."""
+    if not isinstance(row, dict) or row.get("isSidechain") or row.get("isMeta"):
+        return "", ""
+    typ = row.get("type")
+    if kind == "agy":
+        if typ == "PLANNER_RESPONSE":
+            return str(row.get("step_index", "")), _review_text(row.get("content"))
+        return "", ""
+    msg = row.get("payload" if kind == "codex" else "message")
+    if not isinstance(msg, dict):
+        return "", ""
+    if kind == "codex":
+        if (msg.get("thread_id") or msg.get("session_id") or sid) != sid:
+            return "", ""
+        if msg.get("phase") == "analysis":
+            return "", ""
+        turn = msg.get("turn_id") or ""
+        if typ == "event_msg":
+            if msg.get("type") == "agent_message":
+                return str(turn), _review_text(msg.get("message"))
+            item = msg.get("item")
+            if not (msg.get("type") == "item_completed" and isinstance(item, dict)
+                    and item.get("type") == "AgentMessage" and item.get("phase") != "analysis"):
+                return str(turn), ""
+            msg = item
+        elif typ != "response_item" or msg.get("type") != "message" or msg.get("role") != "assistant":
+            return "", ""
+    else:
+        if typ != "assistant" or row.get("sessionId", sid) != sid or msg.get("role", "assistant") != "assistant":
+            return "", ""
+        turn = row.get("promptId") or row.get("uuid") or msg.get("id")
+    parts = msg.get("content")
+    if isinstance(parts, list):
+        parts = " ".join(x["text"] for x in parts if isinstance(x, dict)
+                         and x.get("type") in ("text", "output_text") and isinstance(x.get("text"), str))
+    return str(turn or ""), _review_text(parts)
+
+
+def _review_anchor(fh, offset):
+    start = max(0, offset - 512)
+    fh.seek(start)
+    buf = fh.read(offset - start)
+    if len(buf) != offset - start or (offset and not buf.endswith(b"\n")):
+        raise ValueError("not a complete record boundary")
+    return hashlib.sha256(buf).hexdigest()
+
+
+def _review_log(source, sid, previous):
+    kind, path = source
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("not a regular transcript")
+    with path.open("rb") as fh:
+        st = os.fstat(fh.fileno())
+        identity = [kind, st.st_dev, st.st_ino]
+        turn = ""
+        if previous is not None:
+            start = previous.get("offset")
+            if (previous.get("source") != identity or not is_int(start) or not 0 <= start <= st.st_size
+                    or previous.get("anchor") != _review_anchor(fh, start)):
+                raise ValueError("transcript changed or truncated; take a fresh status-block")
+            turn = previous.get("turn", "")
+            limit = _REVIEW_PAGE
+        else:
+            start = max(0, st.st_size - _REVIEW_TAIL)
+            limit = _REVIEW_TAIL
+            if start:
+                fh.seek(start - 1)
+                if fh.read(1) != b"\n":
+                    fh.readline(limit)
+                    start = fh.tell()
+        fh.seek(start)
+        data = fh.read(min(limit, st.st_size - start))
+        complete = data[:data.rfind(b"\n") + 1]
+        if not complete and len(data) >= limit and previous is not None:
+            raise ValueError("oversized record; inspect the gap before taking a fresh status-block")
+        offset = start + len(complete)
+        anchor = _review_anchor(fh, offset)
+        if path.stat().st_ino != st.st_ino or os.fstat(fh.fileno()).st_size < st.st_size:
+            raise ValueError("transcript replaced during review")
+    excerpts = []
+    skipped = 0
+    last_id = (previous or {}).get("message_id", "")
+    for line in complete.splitlines():
+        row = jload(line)
+        if not isinstance(row, dict):
+            skipped += 1
+            continue
+        marker, text = _review_message(kind, row, sid)
+        turn = marker or turn
+        if not text:
+            continue
+        # Codex emits both response_item and item_completed for the same ID.
+        if kind == "codex":
+            payload = row["payload"]
+            msg = payload.get("item") if row.get("type") == "event_msg" else payload
+            mid = _review_text(msg.get("id"), 128) if isinstance(msg, dict) else ""
+            if mid and mid == last_id:
+                continue
+            last_id = mid
+        excerpts.append(text)
+    return (dict(source=identity, offset=offset, anchor=anchor, turn=_review_text(turn, 100), message_id=last_id),
+            dict(count=len(excerpts), excerpts=excerpts[-3:], skipped=skipped,
+                 more=start + len(data) < st.st_size, partial=offset < st.st_size and start + len(data) == st.st_size))
+
+
+def _review_file(path, old):
+    try:
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return {"status": "not-regular"}
+        def stamp(s):
+            return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+        if old.get("stamp") == stamp(st) and re.fullmatch("[a-f0-9]{64}", old.get("sha256", "")):
+            return {"status": "ok", "stamp": stamp(st), "sha256": old["sha256"]}
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(256 * 1024), b""):
+                digest.update(chunk)
+            if stamp(os.fstat(fh.fileno())) != stamp(st) or stamp(path.lstat()) != stamp(st):
+                return {"status": "unstable"}
+        return {"status": "ok", "stamp": stamp(st), "sha256": digest.hexdigest()}
+    except FileNotFoundError:
+        return {"status": "missing"}
+    except OSError:
+        return {"status": "unreadable"}
+
+
+def _review_read(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("expected a regular file")
+    with path.open("rb") as fh:
+        data = fh.read(_REVIEW_TAIL + 1)
+    if len(data) > _REVIEW_TAIL:
+        raise ValueError("checkpoint or checklist exceeds 256 KiB")
+    return data.decode("utf-8")
+
+
+def _review_snapshot(args):
+    # read_registry() reads an atomic snapshot. 'list' and registry(write=True)
+    # would reconcile receipts and expiry, which is inappropriate for inspection.
+    found = [x for x in read_registry()["leases"] if x["id"] == args.id]
+    if len(found) != 1 or not re.fullmatch(r"[\w.-]+", args.id):
+        raise ValueError("no unique lease with this ID")
+    lease = found[0]
+    scope = lease["scope"]
+    delta = args.cmd == "diff-since"
+    baseline = Path(args.since).expanduser() if args.since else STATE / ("review-" + args.id + ".json")
+    prev = {}
+    if args.since or baseline.exists():
+        prev = json.loads(_review_read(baseline))
+        if (not isinstance(prev, dict) or prev.get("version") != 1 or prev.get("id") != args.id
+                or prev.get("created_at") != lease.get("created_at")
+                or prev.get("scope") != [scope["kind"], scope["id"]]):
+            raise ValueError("checkpoint does not match this lease")
+    elif delta:
+        raise ValueError("diff-since needs --since FILE from status-block --json")
+    key, kind, sid, hook_turn, status = _review_target(lease, args.target or prev.get("target"))
+    if prev and (prev.get("target") != key or prev.get("session") != sid):
+        raise ValueError("target or session changed; set aside the old snapshot and take a fresh status-block")
+    source = _review_source(kind, sid)
+    cursor = summary = None
+    if delta and bool(source) != bool(prev.get("cursor")):
+        raise ValueError("transcript availability changed; take a fresh status-block")
+    if source:
+        cursor, summary = _review_log(source, sid, prev.get("cursor") if delta else None)
+
+    tracked = prev.get("files", {})
+    if not isinstance(tracked, dict) or any(not isinstance(v, dict) for v in tracked.values()):
+        raise ValueError("invalid file snapshot")
+    names = list(dict.fromkeys([*tracked, *(os.path.abspath(os.path.expanduser(x)) for x in args.file)]))
+    if len(names) > 64:
+        raise ValueError("track at most 64 files per snapshot")
+    files, changes = {}, []
+    for name in names:
+        old = tracked.get(name, {})
+        current = files[name] = _review_file(Path(name), old)
+        if (current.get("sha256"), current["status"]) != (old.get("sha256"), old.get("status")):
+            changes.append(name)
+
+    checklist = os.path.abspath(os.path.expanduser(args.checklist)) if args.checklist else prev.get("checklist")
+    pending = None
+    if checklist:
+        lines = _review_read(Path(checklist)).splitlines()
+        items = [_review_text(m[1]) for line in lines
+                 if (m := re.match(r"^\s*[-*+]\s+\[ \]\s+(.+)", line))]
+        # Per-issue counts are supervisor notes, not derived from transport receipts.
+        counters = []
+        for item in items[:8]:
+            pair = re.match(r"^\[R=(\d+) N=(\d+)\]\s", item)
+            counters.append({"rejections": int(pair[1]), "no_progress": int(pair[2])} if pair else None)
+        pending = {"count": len(items), "items": items[:8], "counters": counters}
+
+    delivered = lease.get("reply_session_delivered", {})
+    mark = lease.get("reply_session_mark", {}).get(sid, {})
+    counts = dict(delivered=sum(delivered.values()) if delivered else lease.get("reply_delivered_count"),
+                  session_delivered=delivered.get(sid), no_progress=mark.get("stall"),
+                  strikes=lease.get("reply_strike_count"), submitted=lease.get("reply_submitted_count"))
+    now = time.time()
+    expired = now >= lease.get("last_activity", 0) + lease.get("ttl", DEFAULT_TTL)
+    slot = lease.get("reply_slot")
+    # A recorded slot does not prove a live receiver. Never probe or open its pipe.
+    slot_record = None if not slot else ("expired" if expired or slot["until"] <= now else "recorded")
+    return dict(version=1, id=lease["id"], created_at=lease.get("created_at"),
+                scope=[scope["kind"], scope["id"]], target=key, session=sid, status=status,
+                expired=expired, slot_record=slot_record,
+                hook_turn=_review_text(hook_turn, 100), cursor=cursor, assistant=summary,
+                files=files, changed=changes if delta else None, checklist=checklist, pending=pending,
+                queued=len(lease["queue"]), counts=counts)
+
+
+def _review_print(r):
+    c, a, counts = r["cursor"], r["assistant"], r["counts"]
+    print("Lease", r["id"], "expired" if r["expired"] else "active",
+          "target", _review_text(r["target"]) or "?", _review_text(r["status"]) or "?",
+          "queued", r["queued"], "slot record", r["slot_record"] or "none")
+    print("Session", r["session"] or "?", "hook turn", r["hook_turn"] or "?",
+          "cursor", (c["turn"] or "?") + " @" + str(c["offset"]) if c else "unavailable")
+    if a:
+        print("Assistant", "delta" if r["changed"] is not None else "tail", a["count"],
+              "skipped", a["skipped"], "more" if a["more"] else "", "partial" if a["partial"] else "")
+        if r["changed"] is not None:
+            for line in a["excerpts"]:
+                print("  ·", line)
+    names = list(r["files"]) if r["changed"] is None else r["changed"]
+    print("Files" if r["changed"] is None else "Changed files", len(names) if r["files"] else "not configured")
+    unavailable = [p for p, f in r["files"].items() if f["status"] != "ok" and p not in names]
+    if unavailable:
+        print("Still unavailable", len(unavailable))
+    for name in (names + unavailable)[:8]:
+        info = r["files"][name]
+        print("  ", info.get("sha256", info["status"])[:16], _review_text(name))
+    if len(names) + len(unavailable) > 8:
+        print("  … --json")
+    pending = r["pending"]
+    print("Open items", pending["count"] if pending is not None else "not configured")
+    if pending and any(pending["counters"]):
+        print("  R = rejections, N = consecutive no progress (checklist)")
+    for item in (pending or {}).get("items", []):
+        print("  ·", item)
+    print("Confirmed / session / no progress / native strikes / submitted",
+          " / ".join("?" if v is None else str(v) for v in counts.values()), "(? = unrecorded)")
+
+
+def cmd_review_snapshot(args):
+    try:
+        result = _review_snapshot(args)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        sys.exit("Review unavailable: " + _review_text(str(exc)))
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        _review_print(result)
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="agent-watchdog",
@@ -5457,8 +5781,20 @@ def main():
 
     sub.add_parser("version", help="Show version")
 
+    for command, help_text in (("status-block", "Read-only lease review snapshot"),
+                               ("diff-since", "Assistant and file changes since a review snapshot")):
+        review = sub.add_parser(command, help=help_text)
+        review.add_argument("--id", required=True)
+        review.add_argument("--target", help="Exact lease target key for multi-target scopes")
+        review.add_argument("--file", action="append", default=[], help="Delivery file (repeatable)")
+        review.add_argument("--checklist", help="Markdown acceptance checklist")
+        review.add_argument("--since", metavar="FILE", help="Previous --json snapshot")
+        review.add_argument("--json", action="store_true", help="Print a reusable snapshot to stdout")
+
     args = parser.parse_args()
-    if args.cmd == "worker":
+    if args.cmd in ("status-block", "diff-since"):
+        cmd_review_snapshot(args)
+    elif args.cmd == "worker":
         cmd_worker(args)
     elif args.cmd == "add":
         cmd_add(args)

@@ -69,6 +69,16 @@ polling loops or stealing the user's keyboard input.
    and next action or blocker) so the next wakeup audits incremental changes
    first.
 
+   Check `agent-watchdog status-block --id "$ID"` on wakeup. For the first
+   verified review, include repeatable `--file PATH`, `--checklist FILE` and
+   `--json`. Keep that output in a private file outside the project. Use
+   `agent-watchdog diff-since --id "$ID" --since "$BASE"` for the next review.
+   Use `- [ ] [R=2 N=1] Verify receipt` for per-issue rejection and consecutive
+   no-progress counts. A submission is only a transport receipt. Missing
+   evidence and unrecorded counts require direct verification. Follow
+   `assistant.more` with the next JSON page and only advance the baseline
+   after verification. These queries never acknowledge events or authorize a reply.
+
 ## Lease CLI commands (`tmux`, `cmux`, and plain-terminal `inbox`)
 
 `agent-watchdog` auto-detects the active backend (`--backend auto|tmux|cmux|inbox`):

@@ -37,3 +37,8 @@ does not trigger watchdog mode.
 - **Compact standby cursor:** End each standby turn with a minimal status block
   (checklist IDs, rejection counts, last verified commit/line cursor) so the next
   round audits incremental diffs first.
+  Read `agent-watchdog status-block --id "$ID"`, save a checked `--json`
+  snapshot with `--file` and `--checklist` privately, then review new evidence
+  via `agent-watchdog diff-since --id "$ID" --since "$BASE"`. Verify gaps
+  directly. Advance the snapshot only after review. Keep counts per issue,
+  separate from transport attempts and unconfirmed receipts.

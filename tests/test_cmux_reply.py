@@ -44,6 +44,8 @@ elif args[1:2] == ["terminal"] and args[3:5] == ["screen", "read"]:
 elif args == ["--json", "terminal", scene["target"], "send", "--text", "-", "--wait", "none"]:
     with (root / "sent").open("a") as out:
         print(json.dumps(sys.stdin.read()), file=out)
+    import time
+    (root / "receipt-at").write_text(str(time.time()))
     print(json.dumps(dict(sent=True, terminal=scene["receipt"])))
 else:
     (root / "unexpected").write_text(str(args))
@@ -249,6 +251,52 @@ class TestCmuxReply(unittest.TestCase):
         self.assertNotEqual(self.reply(lid, token).returncode, 0)
         self.assertFalse((self.home / "sent").exists())
 
+    def test_subsecond_backoff_never_advertises_zero(self):
+        lid = self.lease("--allow-reply")
+        registry = next(self.home.glob(".local/state/*/leases.json"))
+        data = json.loads(registry.read_text())
+        now = time.time()
+        data["leases"][0]["reply_fault_backoff_until"] = now + 0.2
+        registry.write_text(json.dumps(data))
+        # Freeze only the isolated CLI process so a slow machine cannot skip the boundary.
+        fixed = ("import runpy,sys,time; sys.argv.pop(0); time.time=lambda: %r; "
+                 "runpy.run_path(sys.argv[0],run_name='__main__')") % now
+        cmd = [sys.executable, "-I", "-c", fixed, str(SCRIPT), "cmux-reply", "--id", lid,
+               "--target", TARGET, "--session", SESSION]
+        result = subprocess.run(cmd, env=self.env, text=True, input="", capture_output=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["fault_backoff_seconds"], 1)
+        self.assertFalse((self.home / "sent").exists())
+
+    def test_backoff_begins_at_receipt_and_resets_after_success(self):
+        lid = self.lease("--allow-reply")
+        self.scene["receipt"] = SUP
+        self.save()
+        rejected = self.reply(lid, self.token(lid))
+        self.assertNotEqual(rejected.returncode, 0)
+        registry = next(self.home.glob(".local/state/*/leases.json"))
+        data = json.loads(registry.read_text())
+        lease = next(x for x in data["leases"] if x["id"] == lid)
+        receipt_at = float((self.home / "receipt-at").read_text())
+        self.assertGreaterEqual(lease["reply_fault_backoff_until"], receipt_at + 30)
+        self.assertEqual(lease["reply_faults"]["transport"], 1)
+        self.assertNotIn("reply_delivered_count", lease)
+        self.assertNotIn("reply_submitted_count", lease)
+        # Advance the disposable fixture past the cooldown and into a new turn.
+        lease["reply_fault_backoff_until"] = 0
+        registry.write_text(json.dumps(data))
+        self.extra["last_input"]["at_ms"] = str(int(self.status["updated_at_ms"]) + 10)
+        self.status.update(updated_seq="14", updated_at_ms=str(int(self.status["updated_at_ms"]) + 500))
+        self.scene["receipt"] = TARGET
+        self.save()
+        result = self.reply(lid, self.token(lid))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        current = next(x for x in json.loads(registry.read_text())["leases"] if x["id"] == lid)
+        self.assertFalse(current.get("reply_faults"))
+        self.assertNotIn("reply_fault_backoff_until", current)
+        self.assertEqual(current["reply_submitted_count"], 1)
+        self.assertNotIn("reply_delivered_count", current)
+
     def test_race_ambiguous_receipt_and_next_turn(self):
         lid = self.lease("--allow-reply")
         token = self.token(lid)
@@ -307,7 +355,7 @@ class TestCmuxReply(unittest.TestCase):
         self.assertNotIn("delivered 3", text)
 
     def test_ambiguous_receipt_counts_fault_not_submitted(self):
-        """回执不明（sent 缺失/终端不符/超时）计入 reply_faults.ambiguous 并退避，
+        """回执不明（sent 缺失/终端不符/超时）计入 reply_faults.transport 并退避，
         不计 reply_submitted_count，也不产生第二次真实投递。"""
         lid = self.lease("--allow-reply")
         token = self.token(lid)

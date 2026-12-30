@@ -13,7 +13,7 @@
 </picture>
 
 <p align="center">
-  <strong>双 AI 盯梢验收闭环：CLI 在干活 AI 一轮结束或掉线卡住时发唤醒线索，另一订阅的监军 AI 按内置规则逐条核对需求、打回漏项并复验——全部通过即结案，同一问题打回 2 次仍未解决则升级交给你。</strong>
+  <strong>双 AI 盯梢验收闭环：CLI 在干活 AI 一轮结束或掉线卡住时发唤醒线索，另一订阅的监军 AI 按内置规则逐条核对需求、打回漏项并复验——全部通过即结案，常规模式下同一问题打回 2 次仍未解决则升级交给你。</strong>
 </p>
 
 <p align="center">
@@ -38,10 +38,10 @@
 
 ## 为什么做 agent-watchdog（监军）
 
-把一串复杂需求交给干活的 AI（例如 Claude Code、Antigravity）后，它干完一轮经常会**漏掉其中一两条需求、或者没做真实验证就宣布“已完成”**。如果你手里有**第二个 AI 订阅**（例如用 Codex 盯 Claude Code / Antigravity），可以让第二个 AI 按监军规则独立核对真实交付物，把缺漏合并打回原会话补完并复验——**全部通过即结案；若同一问题打回 2 次仍未解决则停手升级交给你**，绝不无限死循环。
+把一串复杂需求交给干活的 AI（例如 Claude Code、Antigravity）后，它干完一轮经常会**漏掉其中一两条需求、或者没做真实验证就宣布“已完成”**。如果你手里有**第二个 AI 订阅**（例如用 Codex 盯 Claude Code / Antigravity），可以让第二个 AI 按监军规则独立核对真实交付物，把缺漏合并打回原会话补完并复验——**全部通过即结案；常规模式下，同一问题打回 2 次仍未解决就请你处理**，绝不无限死循环。
 
 <p align="center">
-  <img alt="agent-watchdog 双 AI 监军闭环：CLI 在 AI A 结束或掉线时发唤醒线索，AI B 按规则逐条核对需求、打回漏项并复验，全部通过结案或同错 2 次升级交用户" src="assets/readme/agent-watchdog-story-zh.png" width="100%">
+  <img alt="agent-watchdog 双 AI 监军闭环：CLI 在 AI A 结束或掉线时发唤醒线索，AI B 按规则逐条核对需求、打回漏项并复验，全部通过结案或常规模式同错 2 次升级交用户" src="assets/readme/agent-watchdog-story-zh.png" width="100%">
 </p>
 
 但把「双 AI 监军闭环」真正跑稳时，临时拼凑的做法往往会踩三个坑：
@@ -50,7 +50,7 @@
 - **顶掉用户输入**：盲目向终端敲字会冲掉正在编辑的草稿，或打断监军自己正在生成的回复。
 - **验完一轮就收工**：打回修改后监军会话直接结束，目标修完还要靠人工来回催促复验。
 
-`agent-watchdog` 明确区分了 **CLI 唤醒层** 与 **监军 AI 规则层**（仅依赖 Python 3.9+ 标准库，**零第三方依赖**，无常驻守护进程）：**CLI 只负责**在目标结束、断连或停滞时按租约发送唤醒线索（确认监军空闲且无草稿时投递，否则入队等候本轮结束后补送）；**监军 AI 负责**按仓库附带的 `SKILL.md`/规则预设只读验收、合并打回与复验，并在达标或同一问题触及 2 次打回上限时明确收口。
+`agent-watchdog` 仅依赖 Python 3.9+ 标准库，没有常驻守护进程。**CLI** 处理租约、钩子、低频探活和只读核验，在授权后可向原 cmux 终端交回意见。监军忙碌或有草稿时，唤醒线索留在队列中。**监军** 按 `SKILL.md` 或规则预设只读验收，合并打回后再复验。常规模式下同一问题打回 2 次仍未解决就请用户处理。明确托管时，同一问题最多打回 6 次或连续 3 轮无实质进展，先到即停。上述数字由监军按问题记录，不会扩大回信权限。
 
 ## 核心特点
 
@@ -147,6 +147,22 @@ agent-watchdog cmux-reply --id "$ID" --target "$TERM_ID" --session "$TARGET_UUID
 
 第二条命令只检查。确认仍是刚验过的交付后，把本次令牌填入 `TURN`，从标准输入交一份简短合并意见。使用 UTF-8，最多 3,500 字节，换行会合并为空格。会话、范围或轮次改变，仍在工作、有草稿或身份不明时，禁止发送。在原会话输入中核对编号后才算送达，回执不明不重发。下一次唤醒再验实际交付。续登时去掉 `--allow-reply` 即可撤权。原生对话标签、`tmux` 和 `inbox` 沿用原唤醒流程。
 
+### 唤醒后按租约核验增量
+
+先用 `agent-watchdog list` 核对租约和队列，再运行 `agent-watchdog status-block --id "$ID"`。两个核验命令都只读，不续租、不确认事件、不推进磁盘游标、不开启回信。首次核验时传入实际交付文件和 Markdown 清单，由监军在项目外保存快照。
+
+```bash
+BASE=$(mktemp)
+agent-watchdog status-block --id "$ID" --file ./report.md --file ./result.csv \
+  --checklist "$HOME/review.md" --json > "$BASE"
+agent-watchdog diff-since --id "$ID" --since "$BASE"
+```
+
+- 要只输入 `--id`，把已核验快照保存为状态目录（默认 `~/.local/state/agent-watchdog`）中的 `review-$ID.json`。多目标指定 `--target`，分别使用 `--since` 文件。快照含本机路径和短摘录，请私下保存。
+- 清单示例为 `- [ ] [R=2 N=1] 核对回执`。R 为监军记录的本问题累计打回次数，N 为连续无进展次数，勾选 `[x]` 后退出未过项。程序计数独立展示。传输提交仅表示终端已受理，问号表示未记录。缺失文件、不可用的日志和未配置清单都需要独立核实。
+- 初始游标只读本机对应 Codex、Claude 或 Antigravity 会话末尾 256 KiB。增量每页最多读取 1 MiB 新记录，展示最近 3 条助手文字摘要，仅供定位。最多跟踪 64 份文件，设备、inode、大小、修改及状态时间未变时复用 SHA-256。终端最多列出 8 条路径和 8 个未过项，JSON 保留全部指纹。
+- 用 `diff-since … --json` 输出到**另一个**私有文件。若 `assistant.more` 为真，以上页快照作为 `--since` 继续读取。`partial` 表示半行留到下次，跳过的损坏行或缺口须查原始证据。日志轮换、截断或目标变化时另存旧基线，重新核验。只在实际核对完这些证据后更新基线。
+
 ## 支持的工具与预设矩阵
 
 在临时 cmux 工作区中，用模拟终端和日志回放核对了断连、忙时排队、空闲补送、迟到钩子与跨轮漏报。未主动切断实际模型连接。
@@ -164,7 +180,7 @@ agent-watchdog cmux-reply --id "$ID" --target "$TERM_ID" --session "$TARGET_UUID
 
 ## 可迁移的监军智能体与规则预设
 
-即便换工具或脱离 `cmux`，你也可以直接把整套**监军工作协议**（先简报、只读核验、明示硬约束逐条严验 + 未明示仅打硬伤的二分标准、同轮合并交回、同一问题打回 2 次升级交用户、极简状态游标）迁移到任意 AI 编程工具：
+即便换工具或脱离 `cmux`，你也可以直接把整套**监军工作协议**（先简报、只读核验、明示硬约束逐条严验 + 未明示仅打硬伤的二分标准、同轮合并交回、按监督模式止损、极简状态游标）迁移到任意 AI 编程工具：
 
 - **Claude Code 插件市场**：
   ```text
@@ -183,9 +199,20 @@ agent-watchdog cmux-reply --id "$ID" --target "$TERM_ID" --session "$TARGET_UUID
 `agent-watchdog` 将**唤醒触发（CLI）**与**核验打回（监军 AI 规则）**分层解耦：
 
 1. **先落盘租约、再查终态**：消除“刚检查时还在跑、登记前两秒刚结束”的漏唤醒窗口。
-2. **轻量非阻塞钩子路径**：无活跃租约时直接以退出码 0 返回（标准库单文件 Python 空租约钩子在 `/usr/bin/python3` 3.9 上典型约 ~70–170ms，Python 3.12 约 ~40ms，远低于 3s/5s 钩子超时门槛）；有租约时先过滤子代理负载与嵌套/非交互 CLI 子任务（`-p`/`exec`/`AGENT_WATCHDOG_SUBTASK=1`），再派生一次性后台 worker 按有界 `(session, turn)` 去重处理，绝不卡住宿主 Agent。
+2. **钩子启动**。空租约时 `agent-watchdog hook` 返回退出码 0，不启动后台任务。有租约时先过滤子代理负载与嵌套或非交互 CLI 子任务（`-p`/`exec`/`AGENT_WATCHDOG_SUBTASK=1`），再交给一次性后台进程按 `(session, turn)` 有界去重。
 3. **草稿安全门禁**：终端侧核对光标、提示符、分隔线/占位语与 `End` 键回读；对话侧核对 `session-idle-facts-v1`、`hasDraft` 与附件草稿清单，有任何不确定即保守入队并请求关注。
 4. **线索与指令分离**：唤醒语明确标注只是线索，不把外部钩子负载当作写操作指令；监军先跑 `agent-watchdog list` 核对租约再只读验收。
+
+### 空租约钩子耗时
+
+2026-12-30 在一台 macOS 27.2.1 arm64 设备上实测，表中为**进程墙钟耗时中位数 / P95，单位毫秒**。每次新建进程，使用临时 HOME 和空租约登记表，一次送入完整 Stop 负载后关闭标准输入。每个入口先预热 2 次，再交错测量各 30 次。直调使用 `python -I …/agent_watchdog.py hook`，安装命令包含程序生成的 `/bin/sh` 包装，CLI 使用默认符号链接 `agent-watchdog hook`。
+
+| 解释器 | 直调 | 安装命令 | CLI |
+|---|---:|---:|---:|
+| Python 3.9.6 | 62.0 / 63.7 | 66.0 / 67.6 | 71.8 / 74.4 |
+| Python 3.12.12 | 37.0 / 39.4 | 41.6 / 42.8 | — |
+
+耗时受机器负载、启动缓存和输入是否就绪影响。此前另一组测量为 108–167 毫秒。表中样本不含活跃租约处理、后台任务和端到端通知耗时。
 
 ## 命令参考
 
@@ -196,6 +223,8 @@ agent-watchdog cmux-reply --id "$ID" --target "$TERM_ID" --session "$TARGET_UUID
 | `agent-watchdog uninstall [--tools all\|a,b] [--dry-run]` | 仅移除本工具钩子，保留同组/同文件中的其他钩子 |
 | `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | 核对目标范围（默认 `auto`）的钩子状态、`cmux`/`tmux`/`inbox` 后端就绪情况、当前租约数与长寿 `timer` 磁盘脚本一致性 |
 | `agent-watchdog add --pane <ID> \| --tab <目标> \| --workspace <目标> \| --claude-session <UUID> \| --codex-session <UUID> \| --agy-session <UUID>` | 登记或续期租约（支持 `--backend`、`--ttl`、`--probe`、`--stall`、`--supervisor`、`--name`） |
+| `agent-watchdog status-block --id <租约> [--target <键>] [--file <路径>]… [--checklist <清单>] [--json]` | 只读查看末轮游标、文件指纹、未过项和计数 |
+| `agent-watchdog diff-since --id <租约> [--since <快照>] [--json]` | 查看上次核验以来新增的助手摘要和变更文件指纹 |
 | `agent-watchdog list [--json]` | 执行到期/关闭检查并列出租约、待验队列、`timer` 过期状态与上次唤醒 |
 | `agent-watchdog cmux-reply --id <租约> --target <终端> --session <UUID> [--turn <令牌>]` | 检查已开启 `--allow-reply` 的 cmux 原终端，带令牌时从标准输入提交一次合并意见 |
 | `agent-watchdog wait [--id <租约>] [--timeout <秒>] [--ack] [--json]` | 按写入顺序读本租约最早一条未确认线索。省略 `--ack` 可重复读取，超时退出码为 `2` |

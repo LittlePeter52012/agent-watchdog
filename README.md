@@ -13,7 +13,7 @@
 </picture>
 
 <p align="center">
-  <strong>Two-AI supervision loop: the CLI sends a wake cue when your worker agent finishes, drops, or stalls; a second AI reviewer follows the bundled rule to audit every requirement, send gaps back to re-check, and close on pass or escalate to you if the same issue fails twice.</strong>
+  <strong>Two-AI supervision loop: the CLI sends a wake cue when your worker agent finishes, drops, or stalls; a second AI reviewer follows the bundled rule to audit every requirement, send gaps back to re-check, and close on pass or escalate issues still open after two rejections in interactive mode.</strong>
 </p>
 
 <p align="center">
@@ -38,7 +38,7 @@
 
 ## Why agent-watchdog
 
-When you hand a multi-step task to a coding agent (like Claude Code or Antigravity), it often **drops one or two requirements or declares "done" without verifying edge cases**. If you have a **second AI subscription** (for example, Codex reviewing Claude Code or Antigravity), that second AI can follow the bundled review rule to audit real deliverables, send concrete gaps back to the worker, and re-verify after fixes — **closing cleanly when all requirements pass, or stopping and escalating to you if the same issue fails twice** (never looping forever).
+When you hand a multi-step task to a coding agent (like Claude Code or Antigravity), it often **drops one or two requirements or declares "done" without verifying edge cases**. If you have a **second AI subscription** (for example, Codex reviewing Claude Code or Antigravity), that second AI can follow the bundled review rule to audit real deliverables, send concrete gaps back to the worker, and re-verify after fixes — **closing cleanly when all requirements pass, or escalating an unresolved issue after two rejections in interactive mode** (never looping forever).
 
 <p align="center">
   <img alt="Two-AI supervision loop: CLI wakes Agent B on finish or drop; Agent B audits requirements per rule, returns missed items to re-check, and closes on pass or escalates to you after 2 tries on the same issue" src="assets/readme/agent-watchdog-story-en.png" width="100%">
@@ -50,7 +50,7 @@ Making that two-AI review loop reliable in practice usually breaks in three plac
 - **Clobbered input:** blind keystroke injection overwrites a half-typed draft or interrupts an active review.
 - **One-shot supervision:** after sending feedback once, the supervisor exits and never wakes when the worker finishes the fixes.
 
-`agent-watchdog` cleanly separates the **CLI wake layer** from the **Supervisor AI review rule** (Python 3.9+ stdlib only, **zero third-party dependencies**, no persistent daemon): the **CLI only sends a wake cue** via scoped leases, turn-completion hooks, and a local read-only probe (queueing politely if the supervisor is busy or has a draft); the **Supervisor AI** follows the bundled `SKILL.md`/rule preset to audit read-only, send batched feedback back to the worker, and stop on pass or after 2 rejections on the same issue.
+`agent-watchdog` uses only the Python 3.9+ standard library and needs no persistent daemon. The **CLI** manages leases, hooks, low-frequency probes and read-only review snapshots. It queues wake cues while the supervisor is busy or has a draft and supports authorized feedback to the original cmux terminal. The **supervisor** follows the bundled `SKILL.md` or rule preset to verify deliverables, batch feedback and recheck the work. By default, escalate an issue that remains unresolved after two rejections. In explicitly delegated unattended mode, stop at six rejections per issue or three consecutive rounds without substantive progress, whichever comes first. The supervisor tracks these limits separately from transport permissions.
 
 ## What makes it different
 
@@ -144,6 +144,22 @@ agent-watchdog cmux-reply --id "$ID" --target "$TERM_ID" --session "$TARGET_UUID
 
 The second command only inspects the target. Check that this is still the turn you reviewed before using its token as `TURN`. Send a short UTF-8 review from stdin (up to 3,500 bytes). Line breaks are folded into a single message. Changes in session, scope or turn, ongoing work, drafts and uncertain identity block delivery. Confirm the receipt ID in the original session's input before counting the reply. Never retry an ambiguous submission. Review the next deliverable when the supervisor wakes. Renew without `--allow-reply` to disable replies. Native conversation tabs, `tmux` and `inbox` keep their existing wakeup paths.
 
+### Resume a review without rereading the session
+
+After checking the lease and queue with `agent-watchdog list`, run `agent-watchdog status-block --id "$ID"`. Both review commands are read-only. They never advance a cursor on disk, acknowledge events, change a lease, or open a reply channel. Supply the deliverables and Markdown checklist once and keep the verified JSON snapshot outside the project.
+
+```bash
+BASE=$(mktemp)
+agent-watchdog status-block --id "$ID" --file ./report.md --file ./result.csv \
+  --checklist "$HOME/review.md" --json > "$BASE"
+agent-watchdog diff-since --id "$ID" --since "$BASE"
+```
+
+- To use just `--id`, keep the verified snapshot as `review-$ID.json` in the state directory (default `~/.local/state/agent-watchdog`). Use `--target` and separate `--since` files for multi-target leases. Snapshots contain local paths and short excerpts. Keep them private.
+- An open item such as `- [ ] [R=2 N=1] Verify receipt` carries the supervisor's per-issue rejections and consecutive rounds without progress. Check it off with `[x]`. Machine counters are separate. A submission alone proves only transport acceptance. A question mark means unrecorded. Missing files, unavailable logs and unconfigured checklists require independent verification.
+- The initial cursor covers the last 256 KiB of the exact local Codex, Claude or Antigravity session. A delta reads up to 1 MiB of complete new records and shows up to three assistant excerpts. Treat those as leads. Track up to 64 files. Unchanged device, inode, size, mtime and ctime allow reuse of SHA-256. Text output shows eight paths and eight open items at most. JSON keeps all hashes.
+- For the next checkpoint, redirect `diff-since … --json` to a **different** private file. If `assistant.more` is true, pass that page to `--since` for the next page. An incomplete line stays pending (`partial`). Inspect skipped records or gaps directly. On rotation, truncation or target change, set aside the old baseline and verify again. Advance the baseline only after reviewing the evidence.
+
 ## Supported agent tools & presets
 
 A temporary cmux workspace also exercised disconnects, queued delivery, late hooks and consecutive turns with simulated terminal output and transcript fixtures. Live model connections were left intact.
@@ -183,9 +199,20 @@ You can migrate the **Watchdog Supervisor** workflow (read-only verification, tw
 `agent-watchdog` separates **wakeup signaling (CLI)** from **auditing & handback (Supervisor AI rule)**:
 
 1. **Lease-first ordering:** `agent-watchdog add` atomically persists the lease and starts a lightweight per-lease expiry timer (exits automatically on `stop`, scope closure, or 4h idle).
-2. **Lightweight non-blocking hook path:** When a target ends its turn, `agent-watchdog hook` exits `0` immediately on empty leases (typical stdlib single-file Python cold/warm overhead ~70–170 ms on `/usr/bin/python3` 3.9 or ~40 ms on Python 3.12 — well below 3s/5s hook timeouts). When leases are active, it filters subagent payloads and nested/non-interactive CLI subtasks (`-p`/`exec`/`AGENT_WATCHDOG_SUBTASK=1`), then spawns a detached one-shot worker with bounded `(session, turn)` deduplication so the host agent never blocks.
+2. **Hook startup.** With an empty lease registry, `agent-watchdog hook` returns `0` without starting a worker. With active leases, it filters subagent payloads and nested or non-interactive CLI subtasks (`-p`/`exec`/`AGENT_WATCHDOG_SUBTASK=1`) before delegating bounded `(session, turn)` deduplication to a detached worker.
 3. **Draft-safe delivery:** For terminal supervisors, `agent-watchdog` reads screen cursor details, verifies the prompt marker (`❯`, `›`, `>`) and separator/placeholder, sends a harmless `End` key check, and only injects the wake cue if nothing is typed. For `cmux` conversation tabs, it checks `session-idle-facts-v1`, `hasDraft`, and attachment draft manifests before using native `cmux agent send`.
 4. **Cues, not commands:** Wakeup messages (`[Watchdog Wake] ...`, or Chinese `【监军唤醒】...` when `AGENT_WATCHDOG_LANG=zh`) explicitly mark themselves as cues. Supervisors verify an active lease via `agent-watchdog list` before auditing deliverables read-only.
+
+### Empty-lease hook timing
+
+One macOS 27.2.1 arm64 run on 2026-12-30, **median / P95 wall time in ms**. Each entry started a new process in a temporary home with an empty lease registry and a complete Stop payload on closed stdin. We discarded two warmups per entry and interleaved 30 runs per entry. Direct invokes `python -I …/agent_watchdog.py hook`. The generated command includes the installer's `/bin/sh` wrapper. The CLI column uses the default symlinked `agent-watchdog hook` entry.
+
+| Interpreter | Direct | Generated hook | CLI |
+|---|---:|---:|---:|
+| Python 3.9.6 | 62.0 / 63.7 | 66.0 / 67.6 | 71.8 / 74.4 |
+| Python 3.12.12 | 37.0 / 39.4 | 41.6 / 42.8 | — |
+
+Timings vary with the host, load, startup caches and stdin readiness. A previous audit measured 108–167 ms. These samples exclude active leases, worker execution and end-to-end notification latency.
 
 ## Command reference
 
@@ -196,6 +223,8 @@ You can migrate the **Watchdog Supervisor** workflow (read-only verification, tw
 | `agent-watchdog uninstall [--tools all\|a,b] [--dry-run]` | Cleanly remove only `agent-watchdog` hooks, preserving unrelated hooks |
 | `agent-watchdog doctor [--tools auto\|core\|all\|a,b]` | Verify hook installation for the selected scope (defaults to `auto`), `cmux`/`tmux`/`inbox` readiness, active leases, and whether any running timer predates the script on disk |
 | `agent-watchdog add --pane <id> \| --tab <target> \| --workspace <target> \| --claude-session <uuid> \| --codex-session <uuid> \| --agy-session <uuid>` | Register or renew a supervision lease (`--backend`, `--ttl`, `--probe`, `--stall`, `--supervisor`, `--name`) |
+| `agent-watchdog status-block --id <lease> [--target <key>] [--file <path>]… [--checklist <path>] [--json]` | Read the current cursor, file fingerprints, open items and counters |
+| `agent-watchdog diff-since --id <lease> [--since <snapshot>] [--json]` | Read new assistant excerpts and changed fingerprints since a saved review |
 | `agent-watchdog list [--json]` | Run expiry/closure checks and list active leases, pending queues, timer staleness, and last wake |
 | `agent-watchdog cmux-reply --id <lease> --target <terminal> --session <uuid> [--turn <token>]` | Check a cmux terminal or submit one review from stdin on a lease with `--allow-reply` |
 | `agent-watchdog wait [--id <lease>] [--timeout <sec>] [--ack] [--json]` | Read the oldest unconfirmed event for the lease. Without `--ack`, the next call returns it again. Timeout exits `2` |
