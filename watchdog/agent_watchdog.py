@@ -3474,8 +3474,15 @@ def cmd_worker(args):
                 mismatch_reason = "primary harness is %s, ignoring %s subtask hook" % (
                     "/".join(sorted(term_harnesses)), hook_harness)
             elif is_uuid(hook_session) and term_sids and hook_session not in term_sids:
-                mismatch_reason = "primary session is %s, ignoring other session %s hook" % (
-                    "/".join(s[:8] for s in sorted(term_sids)), hook_session[:8])
+                # Reused terminal (AGY→Claude): term_sids still holds the stale registration.
+                # Same evidence chain as cmux-reply: only allow when daemon roster + sessions
+                # + cwd prove hook_session is the current Claude session on this terminal.
+                daemon_ok = False
+                if term_harnesses == {"claude"}:
+                    daemon_ok, _ = _claude_daemon_session_on_terminal(term, hook_session, cmux_topo)
+                if not daemon_ok:
+                    mismatch_reason = "primary session is %s, ignoring other session %s hook" % (
+                        "/".join(s[:8] for s in sorted(term_sids)), hook_session[:8])
             elif live_sid and live_sid != hook_session:
                 mismatch_reason = "live AGY session is %s, ignoring stale session %s hook" % (
                     live_sid[:8], hook_session[:8])
@@ -3823,7 +3830,7 @@ def _cmux_trusted_empty_prompt(screen, harnesses, session=""):
         # containing an interrupt hint is busy. "esc to interrupt" only appears while busy.
         if _INTERRUPT_FOOTER_RE.search(b):
             return False, "interruptible busy footer still shown"
-        # Claude 2.x status bar opens with an 8-hex session prefix (e.g. "c6a09df2 │ Opus 5.6 …");
+        # Claude 2.x status bar opens with an 8-hex session prefix (e.g. "a1b2c3d4 │ Opus 5.6 …");
         # it must match the session this reply is bound to, so a reused terminal's stale session
         # cannot top the check.
         prefix_match = re.match(r"^\s*([0-9a-fA-F]{8})\s*│", raw)
@@ -3871,12 +3878,37 @@ def _pid_alive(pid):
     return True
 
 
+def _claude_worker_terminal_id(worker):
+    """Parse dispatch.launch.flagArgs for the --mcp-config JSON and return
+    mcpServers.cmux.env.CMUX_TUI_TERMINAL_ID. Only this exact field counts —
+    the same string inside nested env (e.g. CMUX_MCP_UPSTREAMS) is not evidence."""
+    launch = (worker.get("dispatch") or {}).get("launch") or {}
+    flag_args = launch.get("flagArgs")
+    if not isinstance(flag_args, list):
+        return ""
+    mcp_config = None
+    for i, arg in enumerate(flag_args[:-1]):
+        if arg == "--mcp-config" and isinstance(flag_args[i + 1], str):
+            mcp_config = flag_args[i + 1]
+            break
+    if not mcp_config:
+        return ""
+    try:
+        cfg = json.loads(mcp_config)
+    except (ValueError, TypeError):
+        return ""
+    env = (((cfg.get("mcpServers") or {}).get("cmux") or {}).get("env") or {})
+    term_id = env.get("CMUX_TUI_TERMINAL_ID")
+    return term_id if isinstance(term_id, str) else ""
+
+
 def _claude_daemon_session_on_terminal(term_id, req_sid, topo):
     """After a terminal is reused (AGY→Claude etc.), cmux agents[]/term_sids may still
     carry the previous session. Only allow when the daemon roster binds req_sid to this
-    terminal, its repl process is alive, ~/.claude/sessions/<pid>.json records the same
-    sessionId, and the terminal cwd matches the worker cwd. Any missing/conflicting
-    evidence rejects.
+    terminal via the exact flagArgs field, its pid and replPid are alive,
+    ~/.claude/sessions/<replPid>.json records the same sessionId, and worker/dispatch/
+    terminal cwd all exist and agree — missing cwd is insufficient evidence, reject.
+    Any missing/conflicting evidence rejects.
     """
     if not is_uuid(req_sid):
         return False, "--session is not a full UUID"
@@ -3894,10 +3926,7 @@ def _claude_daemon_session_on_terminal(term_id, req_sid, topo):
             continue
         if str(w.get("sessionId") or "").lower() != req_sid:
             continue
-        # The terminal id is embedded in dispatch.launch.flagArgs as multiply-escaped JSON;
-        # match the raw term_id substring over the whole serialized worker (term_… is unique
-        # and sessionId already filters to this session).
-        if term_id not in json.dumps(w, ensure_ascii=False):
+        if _claude_worker_terminal_id(w) != term_id:
             continue
         hits.append((key, w))
     if len(hits) != 1:
@@ -3905,8 +3934,8 @@ def _claude_daemon_session_on_terminal(term_id, req_sid, topo):
     _key, w = hits[0]
     pid = w.get("pid")
     repl_pid = w.get("replPid")
-    if not _pid_alive(pid):
-        return False, "daemon worker process has exited"
+    if not _pid_alive(pid) or not _pid_alive(repl_pid):
+        return False, "daemon worker/repl process has exited"
     sess_file = CLAUDE_SESSIONS_DIR / ("%s.json" % repl_pid)
     try:
         meta = json.loads(sess_file.read_text())
@@ -3915,8 +3944,11 @@ def _claude_daemon_session_on_terminal(term_id, req_sid, topo):
     if str(meta.get("sessionId") or "").lower() != req_sid:
         return False, "session metadata does not match --session"
     worker_cwd = str(w.get("cwd") or "")
+    dispatch_cwd = str(((w.get("dispatch") or {}).get("cwd")) or "")
     term_cwd = str(((topo.terms.get(term_id) or {}).get("cwd")) or "")
-    if worker_cwd and term_cwd and worker_cwd != term_cwd:
+    if not worker_cwd or not dispatch_cwd or not term_cwd:
+        return False, "daemon session cwd evidence incomplete"
+    if worker_cwd != dispatch_cwd or worker_cwd != term_cwd:
         return False, "daemon session cwd does not match terminal"
     return True, ""
 
@@ -4090,7 +4122,8 @@ def cmd_cmux_reply(args):
         ctx, err = _inspect_cmux_reply_candidate(reg, topo, args.id, target_term, target_sid)
         if err:
             sys.exit("cmux-reply check rejected: %s" % err)
-        print(json.dumps({
+        lease_obj = next((x for x in reg.get("leases", []) if x["id"] == args.id), None)
+        check_out = {
             "ok": True,
             "mode": "check",
             "id": ctx["lease_id"],
@@ -4099,7 +4132,10 @@ def cmd_cmux_reply(args):
             "session": ctx["target_session"],
             "marker": ctx["marker"],
             "turn": ctx["turn"],
-        }, ensure_ascii=False))
+        }
+        if lease_obj and lease_obj.get("reply_fault_backoff_until", 0) > time.time():
+            check_out["fault_backoff_seconds"] = int(lease_obj["reply_fault_backoff_until"] - time.time())
+        print(json.dumps(check_out, ensure_ascii=False))
         return
 
     if sys.stdin.isatty():
@@ -4135,6 +4171,9 @@ def cmd_cmux_reply(args):
                     or lease["supervisor"].get("session") != ctx["sup_session"]
                     or is_cmux_supervisor(reg, topo, target_term, ctx["tab_id"], target_sid)):
                 sys.exit("lease, scope or binding changed, send cancelled")
+            if lease.get("reply_fault_backoff_until", 0) > now:
+                remain = int(lease["reply_fault_backoff_until"] - now)
+                sys.exit("transport-fault backoff active, ~%ds remaining; read-only checks only, do not resend blindly" % remain)
             history = reg.setdefault("cmux_replies", {})
             prev = history.get(target_sid)
             if prev and (prev["marker"] == ctx["marker"] or int(prev["last_input_ms"]) >= int(ctx["last_input_ms"])):
