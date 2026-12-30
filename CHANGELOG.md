@@ -4,18 +4,10 @@ All notable changes to `agent-watchdog` are documented here.
 
 ## [Unreleased]
 
-### Added
-- Inspect a lease with `status-block` and compare a saved review with `diff-since`. Both commands are read-only and report the session cursor, file hashes, open checklist items and recorded counts. Deltas include bounded assistant excerpts.
-
-### Fixed
-- Start transport backoff when a failed receipt arrives and round positive remaining time up to the next second.
-- Separate empty-lease startup measurements by interpreter and entry point, and document interactive and unattended review limits.
-- Recognize a Claude Code session hosted by its PTY and daemon only when the process order and session IDs agree. Reject nested tasks and unrelated commands that mention the host flag.
-- Recover Codex stop notifications on a reused cmux tab when the foreground process has one matching writable session file. This check never grants permission to send replies.
-
 ## [0.4.0] - 2026-12-30
 
 ### Added
+- Inspect a lease with `status-block` and compare a saved review with `diff-since`. Both commands are read-only and report the session cursor, file hashes, open checklist items and recorded counts. Deltas include bounded assistant excerpts.
 - Watch an external Codex session by full UUID, including sessions running in cmux.
 - Allow an authorized cmux supervisor terminal to return one review per verified turn with `--allow-reply` and `cmux-reply`. Leases remain read-only by default.
 
@@ -24,6 +16,10 @@ All notable changes to `agent-watchdog` are documented here.
 - Show when a running lease timer predates an on-disk update.
 
 ### Fixed
+- Start transport backoff when a failed receipt arrives and round positive remaining time up to the next second.
+- Separate empty-lease startup measurements by interpreter and entry point, and document interactive and unattended review limits.
+- Recognize a Claude Code session hosted by its PTY and daemon only when the process order and session IDs agree. Reject nested tasks and unrelated commands that mention the host flag.
+- Recover Codex stop notifications on a reused cmux tab when the foreground process has one matching writable session file. This check never grants permission to send replies.
 - Deliver completion events to both a matching tab and an exact session lease. Ignore nested tasks, stale session identities and replayed turns.
 - Distinguish active background work from an idle prompt and ignore recap and resize noise.
 - Return the oldest unacknowledged inbox event and advance only the selected lease, including concurrent readers and events with equal timestamps.
