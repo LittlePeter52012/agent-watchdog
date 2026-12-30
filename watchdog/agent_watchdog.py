@@ -529,7 +529,8 @@ DYNAMIC_TIMER_RE = re.compile(
     r"|\b\d+h\s*\d+m(?:\s*\d+s)?\b|\b\d+m\s*\d+s\b|\b\d{1,2}:\d{2}(?::\d{2})?\b"
 )
 STATUS_BAR_RE = re.compile(
-    r"(?:Context\s+\d+%\s+used|←\s*for\s+agents|ctx\s+[█░]+|^\s*cwd\s+~?/|^\s*\d+\s+warnings?\b|^\s*└\s*Tip:)",
+    r"(?:Context\s+\d+%\s+used|←\s*for\s+agents|ctx\s+[█░]+|^\s*cwd\s+~?/|^\s*\d+\s+warnings?\b|^\s*└\s*Tip:"
+    r"|^\s*[0-9a-f]{8}\s*│\s*\S)",
     re.IGNORECASE,
 )
 CODEX_RECAP_RE = re.compile(r"^(\s*)↳\s*Recap\s*[:：]", re.IGNORECASE)
@@ -611,7 +612,10 @@ PLACEHOLDER_RE = re.compile(
     r'^(?:Ask\s+\w+\s+to\s+do\s+anything|Type\s+a\s+message|Send\s+a\s+message|What\s+would\s+you\s+like|Try\s+")',
     re.IGNORECASE,
 )
+_INTERRUPT_FOOTER_RE = re.compile(r"esc to interrupt|ctrl\+c to interrupt|press esc", re.I)
 CLAUDE_PROJECTS_DIR = Path.home() / ".claude/projects"
+CLAUDE_DAEMON_DIR = Path.home() / ".claude/daemon"
+CLAUDE_SESSIONS_DIR = Path.home() / ".claude/sessions"
 CODEX_SESSIONS_DIR = Path.home() / ".codex/sessions"
 CLAUDE_BOOKKEEPING_TYPES = {
     "cost-state", "last-prompt", "api-request-route", "attachment",
@@ -968,6 +972,14 @@ def valid_lease(item):
         if not isinstance(ld, dict) or not is_num(ld.get("at")) or not isinstance(ld.get("names"), list):
             return False
     if "closing_since" in item and not is_num(item["closing_since"]):
+        return False
+    if "reply_faults" in item:
+        rf = item["reply_faults"]
+        if not isinstance(rf, dict) or not all(isinstance(k, str) and is_num(v) and v >= 0 for k, v in rf.items()):
+            return False
+    if "reply_delivered_count" in item and (not is_int(item["reply_delivered_count"]) or item["reply_delivered_count"] < 0):
+        return False
+    if "reply_fault_backoff_until" in item and not is_num(item["reply_fault_backoff_until"]):
         return False
     if "targets" in item:
         tg = item["targets"]
@@ -1476,9 +1488,17 @@ class Topology:
         return None, "no matching conversation tab"
 
     def terminal_identity(self, term_id):
-        """Extract registered primary harness types and session UUIDs for a cmux terminal."""
+        """Extract registered primary harness types and session UUIDs for a cmux terminal.
+
+        When a terminal is reused (e.g. AGY → Claude Code), agents[]/extra.agent may still
+        carry the previous process's registration. program_status[].app is the fact source
+        for the *current* process: when it yields a single supported harness it overrides the
+        stale harness set. Session UUIDs still merge all sources (the stale sid only affects
+        the uniqueness check, resolved by callers against program_status and the screen).
+        """
         harnesses = set()
         session_ids = set()
+        prog_harnesses = set()
         extra = self.terms.get(term_id, {}).get("extra")
         if isinstance(extra, dict):
             h = normalize_harness(extra.get("agent") or "")
@@ -1491,7 +1511,7 @@ class Topology:
                 if isinstance(item, dict):
                     ph = normalize_harness(item.get("app") or "")
                     if ph:
-                        harnesses.add(ph)
+                        prog_harnesses.add(ph)
         for a in self.agents:
             if a.get("terminal_id") != term_id:
                 continue
@@ -1502,6 +1522,10 @@ class Topology:
             asid = aex.get("agent_session_id")
             if isinstance(asid, str) and is_uuid(asid.strip()):
                 session_ids.add(asid.strip().lower())
+        # program_status is the current-process fact: a single supported harness overrides
+        # stale registrations so a reused terminal is not misjudged as "identity unclear".
+        if len(prog_harnesses) == 1:
+            return prog_harnesses, session_ids
         return harnesses, session_ids
 
     def is_codex(self, term_id):
@@ -3736,13 +3760,21 @@ def current_cmux_supervisor_identity(topo):
     if not info or info.get("lifecycle") != "running":
         return None, None, "current supervisor terminal %s is missing or not running" % term
     apps, sids = topo.terminal_identity(term)
-    if len(apps) != 1 or len(sids) != 1:
-        return None, None, "cannot uniquely verify supervisor terminal session UUID (found %d)" % len(sids)
-    sup_sid = next(iter(sids))
+    if len(apps) != 1:
+        return None, None, "cannot uniquely verify supervisor terminal agent type"
     env_sids = _env_session_uuids()
-    if env_sids != [sup_sid]:
-        return None, None, "environment session UUID does not match cmux terminal bound session"
-    return term, sup_sid, ""
+    if len(sids) == 1 and env_sids == list(sids):
+        return term, next(iter(sids)), ""
+    # Terminal reused (AGY→Claude etc.): cmux still registers the old session. Only allow when
+    # the daemon roster + session metadata prove the env UUID is the Claude session bound here.
+    if apps == {"claude"} and len(env_sids) == 1:
+        env_sid = env_sids[0]
+        ok, _why = _claude_daemon_session_on_terminal(term, env_sid, topo)
+        if ok:
+            return term, env_sid, ""
+    if len(sids) != 1:
+        return None, None, "cannot uniquely verify supervisor terminal session UUID (found %d)" % len(sids)
+    return None, None, "environment session UUID does not match cmux terminal bound session"
 
 
 @contextmanager
@@ -3786,6 +3818,17 @@ def _cmux_trusted_empty_prompt(screen, harnesses, session=""):
         if (AGY_ACTIVE_BOARD_RE.search(b) or ACTIVE_SPINNER_RE.search(b)
                 or re.search(r"\[(?:Image|Attachment|File|Pasted)\b|📎|\b(?:queued|pending permission)\b", b, re.I)):
             return False, "active task, queue or attachment below prompt"
+        # A Claude busy footer like "⏵⏵ bypass permissions on (…) · esc to interrupt" carries a
+        # ⏵⏵ prefix that the idle-chrome allowlist below would otherwise wave through; any line
+        # containing an interrupt hint is busy. "esc to interrupt" only appears while busy.
+        if _INTERRUPT_FOOTER_RE.search(b):
+            return False, "interruptible busy footer still shown"
+        # Claude 2.x status bar opens with an 8-hex session prefix (e.g. "c6a09df2 │ Opus 5.6 …");
+        # it must match the session this reply is bound to, so a reused terminal's stale session
+        # cannot top the check.
+        prefix_match = re.match(r"^\s*([0-9a-fA-F]{8})\s*│", raw)
+        if prefix_match and session and prefix_match.group(1).lower() != session[:8].lower():
+            return False, "status-bar session prefix does not match --session"
         if (STATUS_BAR_RE.search(raw) or (mark == ">" and (AGY_DONE_BOARD_RE.fullmatch(b)
                 or re.fullmatch(r"Gemini [^│]+│ ctx \d+%", b)))
                 or (mark == "❯" and b.startswith(("⏵⏵", "? for shortcuts")))):
@@ -3818,6 +3861,64 @@ def is_cmux_supervisor(reg, topo, term, tab, sid):
                 or sup.get("session") == sid or (key in topo.terms and sid in topo.terminal_identity(key)[1])):
             return True
     return False
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _claude_daemon_session_on_terminal(term_id, req_sid, topo):
+    """After a terminal is reused (AGY→Claude etc.), cmux agents[]/term_sids may still
+    carry the previous session. Only allow when the daemon roster binds req_sid to this
+    terminal, its repl process is alive, ~/.claude/sessions/<pid>.json records the same
+    sessionId, and the terminal cwd matches the worker cwd. Any missing/conflicting
+    evidence rejects.
+    """
+    if not is_uuid(req_sid):
+        return False, "--session is not a full UUID"
+    roster_path = CLAUDE_DAEMON_DIR / "roster.json"
+    try:
+        roster = json.loads(roster_path.read_text())
+    except (OSError, ValueError):
+        return False, "cannot read Claude daemon roster"
+    workers = roster.get("workers") if isinstance(roster, dict) else None
+    if not isinstance(workers, dict):
+        return False, "Claude daemon roster has no workers"
+    hits = []
+    for key, w in workers.items():
+        if not isinstance(w, dict):
+            continue
+        if str(w.get("sessionId") or "").lower() != req_sid:
+            continue
+        # The terminal id is embedded in dispatch.launch.flagArgs as multiply-escaped JSON;
+        # match the raw term_id substring over the whole serialized worker (term_… is unique
+        # and sessionId already filters to this session).
+        if term_id not in json.dumps(w, ensure_ascii=False):
+            continue
+        hits.append((key, w))
+    if len(hits) != 1:
+        return False, "daemon roster binding for %s on this terminal is not unique (%d)" % (req_sid[:8], len(hits))
+    _key, w = hits[0]
+    pid = w.get("pid")
+    repl_pid = w.get("replPid")
+    if not _pid_alive(pid):
+        return False, "daemon worker process has exited"
+    sess_file = CLAUDE_SESSIONS_DIR / ("%s.json" % repl_pid)
+    try:
+        meta = json.loads(sess_file.read_text())
+    except (OSError, ValueError):
+        return False, "missing session metadata for %s" % repl_pid
+    if str(meta.get("sessionId") or "").lower() != req_sid:
+        return False, "session metadata does not match --session"
+    worker_cwd = str(w.get("cwd") or "")
+    term_cwd = str(((topo.terms.get(term_id) or {}).get("cwd")) or "")
+    if worker_cwd and term_cwd and worker_cwd != term_cwd:
+        return False, "daemon session cwd does not match terminal"
+    return True, ""
 
 
 def _inspect_cmux_reply_candidate(reg, topo, args_id, target_term, target_session):
@@ -3868,12 +3969,22 @@ def _inspect_cmux_reply_candidate(reg, topo, args_id, target_term, target_sessio
     harnesses, term_sids = topo.terminal_identity(target_term)
     if len(harnesses) != 1 or not (harnesses <= {"antigravity", "claude", "codex"}):
         return None, "target terminal is not running a supported agent harness"
+    sid_via_daemon = False
     if len(term_sids) != 1 or req_sid not in term_sids:
-        return None, "target terminal session UUID is ambiguous or does not match --session"
-    same_sid_terms = [
-        t["id"] for t in targets
-        if req_sid in topo.terminal_identity(t["id"])[1]
-    ]
+        # Reused terminal: cmux registration may still hold the previous session. Only allow
+        # when the daemon roster + session metadata prove req_sid is the Claude session bound here.
+        if harnesses == {"claude"}:
+            ok, why = _claude_daemon_session_on_terminal(target_term, req_sid, topo)
+            if not ok:
+                return None, why
+            sid_via_daemon = True
+        else:
+            return None, "target terminal session UUID is ambiguous or does not match --session"
+    same_sid_terms = []
+    for t in targets:
+        _h2, _s2 = topo.terminal_identity(t["id"])
+        if req_sid in _s2 or (harnesses == {"claude"} and t["id"] == target_term):
+            same_sid_terms.append(t["id"])
     if same_sid_terms != [target_term]:
         return None, "multiple or ambiguous terminals match target session within scope"
 
@@ -3884,9 +3995,24 @@ def _inspect_cmux_reply_candidate(reg, topo, args_id, target_term, target_sessio
         return None, "target agent is missing from active cmux agents snapshot"
     agent = matching_agents[0]
     aex = agent.get("extra") or {}
-    if (str(agent.get("state") or agent.get("status") or "").lower() not in ("idle", "done")
-            or not isinstance(aex, dict) or str(aex.get("agent_session_id") or "").lower() != req_sid
-            or normalize_harness(aex.get("agent")) not in harnesses):
+    agent_sid = str(aex.get("agent_session_id") or "").lower()
+    agent_harness = normalize_harness(aex.get("agent"))
+    if str(agent.get("state") or agent.get("status") or "").lower() not in ("idle", "done") \
+            or not isinstance(aex, dict):
+        return None, "target not idle or agent identity unconfirmed"
+    if sid_via_daemon:
+        # On a reused terminal the agents[] record may still be the previous harness's stale
+        # registration: the session binding is already proven by the daemon roster, so agents[]
+        # only needs to show one idle Agent UI. But a record of a *different* claude session, or
+        # a missing/malformed sid, is still an identity conflict.
+        if agent_sid == req_sid:
+            pass
+        elif agent_harness == "claude" or not is_uuid(agent_sid):
+            return None, "target not idle or agent identity unconfirmed"
+        # agent_harness is a stale cross-harness record (e.g. antigravity/codex) with a full
+        # UUID: treat as reuse residue and do not block; real busy state is gated by
+        # program_status and the screen checks below.
+    elif agent_sid != req_sid or agent_harness not in harnesses:
         return None, "target not idle or agent identity unconfirmed"
     busy_flags = ("working_below", "workingBelow", "subagents_running", "subagentsRunning",
                   "background_agents", "queued", "pending_permissions", "pendingPermissions",
@@ -4056,6 +4182,20 @@ def cmd_cmux_reply(args):
                 for lease in reg["leases"]:
                     if (lease.get("last_cmux_reply") or {}).get("id") == rid:
                         lease["last_cmux_reply"] = rec
+                        # Separate transport faults from business counting: a transport fault
+                        # backs off this lease's replies without consuming the delivered budget;
+                        # a clean submit is the only path that increments reply_delivered_count.
+                        lease.setdefault("reply_faults", {})
+                        if send_state == "submitted":
+                            lease["reply_faults"].pop("transport", None)
+                            lease["reply_delivered_count"] = lease.get("reply_delivered_count", 0) + 1
+                            lease.pop("reply_fault_backoff_until", None)
+                        else:
+                            faults = lease["reply_faults"]
+                            faults["transport"] = faults.get("transport", 0) + 1
+                            # Exponential backoff on consecutive transport faults (base 30s, cap 10min).
+                            backoff = min(600.0, 30.0 * (2 ** min(faults["transport"] - 1, 5)))
+                            lease["reply_fault_backoff_until"] = now + backoff
 
         log("cmux-reply %s -> %s state=%s turn=%s" % (rid, target_term[:12], send_state, req_turn))
         if send_state != "submitted":
