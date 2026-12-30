@@ -2,6 +2,12 @@
 
 All notable changes to `agent-watchdog` are documented here.
 
+## [Unreleased]
+
+### Fixed
+- Recognize a Claude Code session hosted by its PTY and daemon only when the process order and session IDs agree. Reject nested tasks and unrelated commands that mention the host flag.
+- Recover Codex stop notifications on a reused cmux tab when the foreground process has one matching writable session file. This check never grants permission to send replies.
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

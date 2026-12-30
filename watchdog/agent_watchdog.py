@@ -3375,6 +3375,44 @@ def exact_external_target(reg, harness, sid):
     }, "antigravity session id"
 
 
+def _foreground_codex_session(term):
+    """On a reused cmux tab, accept only the foreground Codex process's single writable rollout."""
+    rc, out, _ = cmux("--json", "terminal", term, "process", "show", timeout=1)
+    proc = jload(out) if rc == 0 else None
+    if not isinstance(proc, dict) or os.path.basename(str(proc.get("foreground_executable"))) != "codex":
+        return ""
+    pid = proc.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        return ""
+
+    def foreground_pid():
+        return subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "tpgid="],
+                                       text=True, timeout=1, stderr=subprocess.DEVNULL).strip()
+
+    try:
+        fg = foreground_pid()
+        if not fg.isdecimal() or int(fg) <= 1:
+            return ""
+        files = subprocess.check_output(["/usr/sbin/lsof", "-nP", "-a", "-p", fg, "-Fpcfan"],
+                                        text=True, timeout=1, stderr=subprocess.DEVNULL)
+        if foreground_pid() != fg:
+            return ""
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return ""
+    lines = files.splitlines()
+    if lines[:2] != ["p" + fg, "ccodex"]:
+        return ""
+    root = re.escape(str(CODEX_HOOKS.parent / "sessions"))
+    rollouts = set()
+    for access, name in zip(lines, lines[1:]):
+        if access not in ("au", "aw"):
+            continue
+        match = re.fullmatch(r"n" + root + r"/\d{4}/\d{2}/\d{2}/rollout-[^/]+-(.{36})\.jsonl", name)
+        if match and is_uuid(match[1]):
+            rollouts.add(match[1].lower())
+    return next(iter(rollouts)) if len(rollouts) == 1 else ""
+
+
 def reused_agy_session(topo, term, registered):
     """Verify live Antigravity session ID on a reused cmux terminal via activity timing and status bar."""
     extra = topo.terms[term].get("extra") or {}
@@ -3511,6 +3549,11 @@ def cmd_worker(args):
             if (hook_harness == "antigravity" and term_harnesses == {"antigravity"}
                     and term_sids and term in cmux_topo.terms and is_uuid(hook_session)):
                 live_sid = reused_agy_session(cmux_topo, term, term_sids)
+            if (hook_harness == "codex" and term_harnesses == {"codex"} and len(term_sids) == 1
+                    and is_uuid(hook_session) and hook_session not in term_sids):
+                # Recover a missed tab notification only. Never grant reply authorization here.
+                if _foreground_codex_session(term) == hook_session:
+                    term_sids = {hook_session}
             mismatch_reason = ""
             if hook_harness and term_harnesses and hook_harness not in term_harnesses:
                 mismatch_reason = "primary harness is %s, ignoring %s subtask hook" % (

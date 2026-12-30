@@ -2589,6 +2589,35 @@ class TestReliabilityAndSubtaskHardening(unittest.TestCase):
             self.assertEqual(run_cli(td, "wait", "--id", lid_agy, "--ack", "--timeout", "1", "--json").returncode, 2)
             self.assertEqual(run_cli(td, "stop", "--id", lid_agy).returncode, 0)
 
+    def test_foreground_codex_session(self):
+        with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
+            sid = "11111111-2222-4333-8444-555555555555"
+            other = "99999999-2222-4333-8444-555555555555"
+            path = mod.CODEX_HOOKS.parent / "sessions/2026/01/02" / ("rollout-2026-01-02T00-00-00-" + sid + ".jsonl")
+            process = {"pid": 50, "foreground_executable": "/opt/bin/codex"}
+            files = "p77\nccodex\nf4\nau\nn%s\n" % path
+            with mock.patch.object(mod, "cmux", return_value=(0, json.dumps(process), "")) as cmux, \
+                 mock.patch.object(mod.subprocess, "check_output") as read:
+                for listing, expected in (
+                    (files, sid),
+                    (files + "f9\nar\nn%s\n" % str(path).replace(sid, other), sid),
+                    (files + "f9\naw\nn%s\n" % str(path).replace(sid, other), ""),
+                    (files.replace("au\n", "ar\n"), ""),
+                    (files.replace("ccodex", "cother"), ""),
+                    (files.replace(".codex", ".other"), ""),
+                    (files.replace("p77", "p123"), ""),
+                ):
+                    read.side_effect = ["77\n", listing, "77\n"]
+                    self.assertEqual(mod._foreground_codex_session("term_a"), expected, "foreground rollout")
+                read.side_effect = ["77\n", files, "78\n"]
+                self.assertEqual(mod._foreground_codex_session("term_a"), "", "foreground changed")
+                read.side_effect = FileNotFoundError()
+                self.assertEqual(mod._foreground_codex_session("term_a"), "", "no lsof")
+                read.reset_mock()
+                cmux.return_value = (0, json.dumps(dict(process, foreground_executable="/bin/sh")), "")
+                self.assertEqual(mod._foreground_codex_session("term_a"), "", "wrong foreground")
+                read.assert_not_called()
+
     def test_11_cmux_tab_and_exact_uuid_coexistence_and_isolation(self):
         with tempfile.TemporaryDirectory() as td, load_mod(td) as mod:
             now = time.time()
@@ -2670,6 +2699,26 @@ class TestReliabilityAndSubtaskHardening(unittest.TestCase):
                         by_id = {x["id"]: x for x in mod.read_registry()["leases"]}
                         self.assertEqual(len(by_id["L_tab_" + harness]["queue"]), 1)
                         self.assertEqual(len(by_id["L_ext_" + harness]["queue"]), 1)
+
+            # A reused Codex terminal may still be registered to the previous agent.
+            topo = build_topo()
+            topo.terms["term_a"]["extra"].update(agent="antigravity", agent_session_id=agy_sid,
+                                                  program_status=[{"app": "codex", "state": "done"}])
+            topo.agents[0]["extra"].update(agent="antigravity", agent_session_id=agy_sid)
+            with mod.registry(write=True) as reg:
+                reg["leases"] = [
+                    self._make_lease(now, lease_id="L_tab", kind="tab", scope_id="tab_a"),
+                    self._make_lease(now, lease_id="L_ext", backend="inbox", kind="codex_session", scope_id=codex_sid),
+                ]
+            with mock.patch.object(mod, "snapshot", return_value=topo), \
+                 mock.patch.object(mod, "flush_supervisor_batches", return_value=[]), \
+                 mock.patch.object(mod, "_foreground_codex_session", return_value=codex_sid) as foreground:
+                for sid, turn in ((codex_sid, "main"), (codex_sid, "main"), (other_sid, "wrong")):
+                    mod.cmd_worker(wargs("term_a", "codex", sid, turn))
+                self.assertEqual({x["id"]: x["seq"] for x in mod.read_registry()["leases"]}, {"L_tab": 1, "L_ext": 1})
+                foreground.return_value = ""
+                mod.cmd_worker(wargs("term_a", "codex", codex_sid, "no-proof"))
+                self.assertEqual({x["id"]: x["seq"] for x in mod.read_registry()["leases"]}, {"L_tab": 1, "L_ext": 2})
 
             # Subtask isolation: AGENT_WATCHDOG_SUBTASK=1 strips CMUX_TUI_TERMINAL_ID and only exact UUID lease wakes
             topo = build_topo()
